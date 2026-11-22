@@ -1,6 +1,6 @@
 # Personal Raffstore fork — fast iteration
 
-ESPHome 2026.9.1, ESP32-S3 N16R8, CC1101, YAML/native HA only.
+ESPHome 2026.11.0, ESP32-S3 N16R8, CC1101, YAML/native HA only.
 The user prioritizes quick device debugging over exhaustive verification.
 
 - Small change: inspect the diff and run only the relevant quick check.

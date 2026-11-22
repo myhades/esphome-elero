@@ -1,6 +1,6 @@
 # Elero Raffstore for ESPHome
 
-ESP32-S3 N16R8 + CC1101, ESPHome 2026.9.1. Native Home Assistant integration without Web UI, Node or pnpm.
+ESP32-S3 N16R8 + CC1101, ESPHome 2026.11.0. Native Home Assistant integration without Web UI, Node or pnpm.
 
 ## Setup
 

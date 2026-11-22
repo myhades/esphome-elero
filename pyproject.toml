@@ -8,10 +8,14 @@ dependencies = []
 
 [dependency-groups]
 dev = [
-    "esphome==2026.9.1",
+    "esphome==2026.11.0",
     "ruff>=0.11",
     "pytest>=8.0",
 ]
+
+[tool.uv]
+# ESPHome 2026.11.0 has conflicting cryptography pins on Intel macOS.
+environments = ["sys_platform != 'darwin' or platform_machine != 'x86_64'"]
 
 [tool.ruff]
 line-length = 120
