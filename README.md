@@ -12,10 +12,12 @@ ESPHome component for controlling Elero Venetian blinds with an ESP32-S3 and a C
 
 ```yaml
 external_components:
-  - source: github://myhades/esphome-elero@main
+  - source: github://myhades/esphome-elero@stable
     components: [elero]
+    refresh: 0s
 ```
 
+`stable` follows published, non-prerelease versions. Use `@main` for development.
 See [tests/firmware.yaml](tests/firmware.yaml) for the SPI, radio and cover settings.
 Use your own pins, paired addresses, channel and travel times.
 
