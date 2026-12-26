@@ -865,12 +865,14 @@ void DeviceRegistry::on_rf_packet(const RfPacketInfo &pkt, uint32_t now) {
             dispatch_status_(*dev, pkt.state, now);
         }
     } else if (packet::is_command_packet(pkt.type)) {
-        // Remote commands are passive — we only auto-discover the remote.
-        // The blind's status response (via dispatch_status_) handles state.
+        // Observe only commands addressed to this receiver, including group frames.
         if (!yaml_mode_) track_remote_(pkt, now);
         for (auto &dev : slots_) {
-            if (!dev.active || !dev.is_cover() || dev.config.command_destination() != pkt.dst ||
-                dev.config.src_address != pkt.src || dev.config.channel != pkt.channel) continue;
+            const auto &cfg = dev.config;
+            if (!dev.active || !dev.is_cover() || cfg.src_address != pkt.src || cfg.channel != pkt.channel) continue;
+            // Raffstore: the replying motor identifies the receiver. A TX override may be a different group member.
+            const uint32_t receiver = cfg.command_profile == 1 ? cfg.dst_address : cfg.command_destination();
+            if (!packet::command_targets(pkt.type, pkt.raw, pkt.dests_len, receiver)) continue;
             if (dev.rf.remote_command.repeated(now, pkt.type, pkt.cnt, pkt.command)) continue;
             auto &observed_cover = std::get<CoverDevice>(dev.logic);
             if (dev.config.command_profile == 1 &&

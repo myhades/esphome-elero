@@ -43,7 +43,7 @@ struct RfPacketInfo {
   uint32_t timestamp_ms;
   int64_t decoded_at_us{0};  ///< esp_timer_get_time() when decode completed (us, for latency tracking)
   uint32_t src;           ///< Source address (remote for commands, blind for status)
-  uint32_t dst;           ///< Destination address (blind for commands, remote for status)
+  uint32_t dst;           ///< First destination only (diagnostics)
   uint8_t channel;
   uint8_t type;           ///< Message type byte (0x6a=command, 0xca=status, etc.)
   uint8_t type2;          ///< Secondary type byte
@@ -55,6 +55,7 @@ struct RfPacketInfo {
   bool crc_ok;            ///< CRC status from CC1101 appended byte
   uint8_t hop;
   uint8_t payload[8];
+  uint8_t dests_len;     ///< Validated RX destination bytes in raw
   uint8_t raw_len;
   uint8_t raw[CC1101_FIFO_LENGTH];
 };

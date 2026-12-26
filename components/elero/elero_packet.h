@@ -402,6 +402,16 @@ constexpr size_t CRYPTO_CODE = 20;   // Start of 8-byte encrypted section
 /// Address size in bytes (big-endian 24-bit addresses)
 constexpr size_t ADDR_SIZE = 3;
 
+/// Use only with a parsed RX frame and its validated destination byte count.
+/// A group retry may omit receivers that already responded.
+inline bool command_targets(uint8_t type, const uint8_t *raw, size_t dests_len, uint32_t receiver) {
+  if (!is_command_packet(type)) return false;
+  for (size_t offset = 0; offset + ADDR_SIZE <= dests_len; offset += ADDR_SIZE) {
+    if (extract_addr(raw + pkt_offset::FIRST_DEST + offset) == receiver) return true;
+  }
+  return false;
+}
+
 /// CC1101 appends 2 bytes after packet data: RSSI (1 byte) + LQI with CRC bit (1 byte)
 constexpr uint8_t CC1101_APPEND_SIZE = 2;
 

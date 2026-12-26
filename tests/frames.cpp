@@ -35,6 +35,35 @@ struct Hub {
   }
 };
 
+void test_group_stop() {
+  // One MonoTel 2 press. The second receiver responds and drops out of both retries.
+  constexpr uint8_t direct[] = {
+      0x20,1,0x6a,0x10,0,1,0x11, 1,2,3, 1,2,3, 1,2,3, 2, 7,8,9, 4,5,6, 0,1,
+      0x81,0x6d,0x46,0xab,0x71,0x5d,0xd5,0x57, 0x42,0xb0};
+  constexpr uint8_t reply[] = {
+      0x1d,0xd4,0xca,0x10,0x0a,1,1, 4,5,6, 4,5,6, 1,2,3, 1, 1,2,3, 1,0x62,
+      0xf2,0x66,0xbc,0xaa,0xde,0x55,0x73,0x91, 0x14,0xb0};
+  constexpr uint8_t retry[] = {
+      0x1d,2,0x6a,0x10,0x0a,1,0x11, 1,2,3, 1,2,3, 1,2,3, 1, 7,8,9, 0,1,
+      0x81,0x6d,0x46,0xab,0x71,0x5d,0xd5,0x57, 0x4c,0xb1};
+  constexpr uint8_t relay[] = {
+      0x1d,3,0x69,0x11,0x1a,1,0x11, 1,2,3, 10,11,12, 1,2,3, 1, 7,8,9, 0,1,
+      0x81,0x6d,0x46,0xab,0x71,0x5d,0xd5,0x57, 0xf2,0xaf};
+  auto targets = [](const auto &raw, uint32_t address) {
+    const auto frame = parse_packet(raw, sizeof raw);
+    assert(frame.valid);
+    if (is_command_packet(frame.type)) assert(frame.command == command::STOP);
+    return command_targets(frame.type, raw, frame.dests_len, address);
+  };
+  const auto status = parse_packet(reply, sizeof reply);
+  assert(status.valid && status.state == state::STOPPED && status.src_addr == 0x040506);
+  assert(targets(direct, 0x070809) && targets(direct, status.src_addr));
+  assert(!targets(direct, 0x090405) && !targets(direct, 0x010203));
+  assert(!targets(reply, 0x010203) && !targets(GROUP, 0x110203));
+  assert(targets(retry, 0x070809) && !targets(retry, status.src_addr));
+  assert(targets(relay, 0x070809) && !targets(relay, status.src_addr));
+}
+
 void test_interruptions() {
   MockTimeProvider clock;
   set_time_provider(&clock);
@@ -113,6 +142,7 @@ void test_interruptions() {
 }  // namespace
 
 void test_frames() {
+  test_group_stop();
   test_interruptions();
   auto stop = parse_packet(STOP, sizeof STOP);
   assert(stop.valid && stop.command == command::STOP && stop.counter == 228 && stop.prefix[1] == 1);

@@ -551,6 +551,7 @@ optional<RfPacketInfo> Elero::decode_packet(const uint8_t *buf, size_t buf_len) 
   pkt.timestamp_ms = millis();
   pkt.src = r.src_addr;
   pkt.dst = r.dst_addr;
+  pkt.dests_len = r.dests_len;
   pkt.channel = r.channel;
   pkt.type = r.type;
   pkt.type2 = r.type2;
@@ -599,7 +600,7 @@ void Elero::dispatch_packet(const RfPacketInfo &pkt) {
            static_cast<unsigned long>(extract_addr(pkt.raw + pkt_offset::FWD_ADDR)),
            pkt.raw[pkt_offset::NUM_DESTS], destination_width(pkt.type),
            format_hex_pretty(pkt.raw + pkt_offset::FIRST_DEST,
-                             pkt.raw[pkt_offset::NUM_DESTS] * destination_width(pkt.type)).c_str());
+                             pkt.dests_len).c_str());
 
   // Dispatch through unified device registry (state machines, adapters, observers)
   if (this->registry_ != nullptr) {
