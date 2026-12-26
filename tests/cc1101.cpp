@@ -96,6 +96,8 @@ int main() {
     assert(f.init() && !f.selected && !f.miso.busy_reads);
     assert((f.commands == std::vector<uint8_t>{CC1101_SRES, CC1101_SRX}));
     assert(f.reg[CC1101_IOCFG0] == 6 && f.reg[CC1101_MARCSTATE] == CC1101_MARCSTATE_RX);
+    assert(f.reg[CC1101_FOCCFG] == 0x1e && f.reg[CC1101_FSCTRL0] == 0);
+    assert(f.reg[CC1101_FREQ2] == 0x21 && f.reg[CC1101_FREQ1] == 0x71 && f.reg[CC1101_FREQ0] == 0x7a);
     f.miso.high = true;
     assert(!f.tx_prepare_for_fsm() && !f.selected && f.commands.size() == 2);
     f.miso.high = false;

@@ -22,7 +22,9 @@ constexpr uint8_t SYNC1 = 0xD3, SYNC0 = 0x91;
 constexpr uint8_t MDMCFG2 = 0x13;  // GFSK, 30/32 sync bits
 constexpr uint8_t MDMCFG1 = 0x52;  // 12-byte TX preamble
 constexpr uint8_t PKTCTRL1 = 0x8C; // PQT=4, CRC auto-flush, append status
-constexpr uint8_t FOCCFG = 0x1D;   // compensation range +/- channel bandwidth / 8
+// This motor repeatedly reached +18 FREQEST steps at the BW/8 limit.
+// Give RX tracking BW/4 headroom without changing the RF center or TX.
+constexpr uint8_t FOCCFG = 0x1E;
 constexpr uint8_t MDMCFG4 = 0x7B;
 constexpr uint8_t MDMCFG3 = 0x83;
 constexpr uint32_t BIT_RATE = (uint64_t(XTAL_HZ) * (256 + MDMCFG3) << (MDMCFG4 & 0x0f)) >> 28;
