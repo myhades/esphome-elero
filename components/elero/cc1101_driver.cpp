@@ -120,91 +120,135 @@ bool CC1101Driver::has_data() {
   return this->rx_ready_ != nullptr && this->rx_ready_->load(std::memory_order_acquire);
 }
 
+bool CC1101Driver::gdo_high_() const {
+  return this->irq_pin_ && this->irq_pin_->digital_read();
+}
+
 size_t CC1101Driver::read_fifo(uint8_t *buf, size_t max_len) {
-  uint8_t len = this->read_status_reliable_(CC1101_RXBYTES);
-
-  // Overflow — FIFO data unreliable, flush and bail
-  if (len & packet::cc1101_status::RXBYTES_OVERFLOW_BIT) {
-    ESP_LOGV(TAG, "Rx overflow, flushing FIFOs");
-    this->stat_fifo_overflows_.fetch_add(1, std::memory_order_relaxed);
-    this->flush_and_rx();
+  const uint8_t bytes = this->read_status_reliable_(CC1101_RXBYTES);
+  // An intervening IRQ invalidates any previous stuck-high observation.
+  this->probing_ = false;
+  // A second packet can already be in progress when the task services the first IRQ.
+  // Never clamp overflow, unstable SPI or the extra prefetch byte to 64.
+  if (bytes > CC1101_FIFO_LENGTH + 1 || bytes > max_len || this->gdo_high_()) {
+    this->last_radio_check_ms_ = millis() - packet::timing::RADIO_WATCHDOG_INTERVAL;
     return 0;
   }
-
-  uint8_t fifo_count = len & packet::cc1101_status::BYTE_COUNT_MASK;
-  if (fifo_count == 0) {
-    return 0;
-  }
-
-  // Clamp to buffer size and FIFO length
-  if (fifo_count > max_len) {
-    ESP_LOGV(TAG, "RXBYTES (%d) > buffer (%d), clamping", fifo_count, static_cast<int>(max_len));
-    fifo_count = static_cast<uint8_t>(max_len);
-  }
-  if (fifo_count > CC1101_FIFO_LENGTH) {
-    ESP_LOGV(TAG, "RXBYTES > FIFO length (%d), clamping", fifo_count);
-    fifo_count = CC1101_FIFO_LENGTH;
-  }
-
-  this->read_buf(CC1101_RXFIFO, buf, fifo_count);
-  return fifo_count;
+  if (bytes) this->read_buf(CC1101_RXFIFO, buf, bytes);
+  return bytes;
 }
 
 RadioHealth CC1101Driver::check_health() {
-  uint32_t now = millis();
-  if (now - this->last_radio_check_ms_ < packet::timing::RADIO_WATCHDOG_INTERVAL) {
-    return RadioHealth::OK;
+  const uint32_t now = millis();
+  if (this->mode() != RadioMode::RX || !this->tx_fsm_.is_idle()) return RadioHealth::OK;
+  if (this->probing_ && (!this->gdo_high_() || this->has_data())) {
+    this->probing_ = false;
+    this->last_radio_check_ms_ = now - packet::timing::RADIO_WATCHDOG_INTERVAL;
   }
+  if (this->probing_ ? now - this->probe_ms_ < 50
+                     : now - this->last_radio_check_ms_ < packet::timing::RADIO_WATCHDOG_INTERVAL)
+    return RadioHealth::OK;
   this->last_radio_check_ms_ = now;
+  const bool confirming = this->probing_;
+  this->probing_ = false;
 
-  uint8_t marc = this->read_status(CC1101_MARCSTATE) & packet::cc1101_status::MARCSTATE_MASK;
+  const uint8_t marc = this->read_status_reliable_(CC1101_MARCSTATE);
+  const uint8_t bytes = this->read_status_reliable_(CC1101_RXBYTES);
+  const bool high = this->gdo_high_();
+  const uint8_t pkt = this->read_status(CC1101_PKTSTATUS);
+  const auto rssi = static_cast<int8_t>(this->read_status(CC1101_RSSI));
+  ESP_LOGD(TAG, "health: MARCSTATE=0x%02x RXBYTES=0x%02x GDO0=%d PKTSTATUS=0x%02x RSSI=%d dBm",
+           marc, bytes, high, pkt, rssi / 2 - 74);
 
-  // Log RSSI for TX hardware test (read CC1101 RSSI register in RX mode)
-  uint8_t rssi_raw = this->read_status(CC1101_RSSI);
-  int16_t rssi_dbm = (rssi_raw >= 128) ? ((rssi_raw - 256) / 2 - 74) : (rssi_raw / 2 - 74);
-  ESP_LOGD(TAG, "health: MARCSTATE=0x%02x RSSI=%d dBm (raw=0x%02x)", marc, rssi_dbm, rssi_raw);
-
-  // RX is the expected idle state
-  if (marc == CC1101_MARCSTATE_RX) {
+  if (marc == 0 || marc > CC1101_MARCSTATE_TXFIFO_UFLOW || (bytes & 0x7f) > CC1101_FIFO_LENGTH + 1) {
+    ESP_LOGW(TAG, "Invalid SPI sample marc=%02x bytes=%02x", marc, bytes);
     return RadioHealth::OK;
   }
-
-  // Transient calibration/wind-down states — will reach RX on their own
-  if (marcstate_is_transient(marc)) {
-    return RadioHealth::OK;
-  }
-
-  // RXFIFO overflow — radio is deaf until flushed
-  if (marc == CC1101_MARCSTATE_RXFIFO_OFLOW) {
-    ESP_LOGW(TAG, "Radio watchdog: RX FIFO overflow, flushing");
-    this->stat_watchdog_recoveries_.fetch_add(1, std::memory_order_relaxed);
+  if (marc == CC1101_MARCSTATE_RXFIFO_OFLOW || (bytes & packet::cc1101_status::RXBYTES_OVERFLOW_BIT)) {
+    ESP_LOGW(TAG, "RX overflow marc=%02x bytes=%02x GDO0=%d", marc, bytes, high);
+    this->stat_fifo_overflows_++;
+    this->rx_recovery_pending_ = true;
     return RadioHealth::FIFO_OVERFLOW;
   }
-
-  // Stuck in IDLE — radio stopped listening
-  if (marc == CC1101_MARCSTATE_IDLE) {
-    ESP_LOGW(TAG, "Radio watchdog: stuck in IDLE, restarting RX");
-    this->stat_watchdog_recoveries_.fetch_add(1, std::memory_order_relaxed);
-    return RadioHealth::STUCK;
+  if (marc == CC1101_MARCSTATE_RX) {
+    if (high) {
+      // TI SWRZ020E p.8: RX can wedge with 65 bytes, no overflow flag and
+      // no falling edge. Recheck after more than a full packet airtime.
+      if (!(pkt & 1)) {
+        ESP_LOGW(TAG, "GDO0 mismatch pin=%d pkt=%02x", high, pkt);
+        return RadioHealth::OK;
+      }
+      if (confirming && bytes == this->probe_bytes_) {
+        const bool full = bytes == CC1101_FIFO_LENGTH + 1;
+        if (full) {
+          this->hidden_overflows_++;
+          this->stat_fifo_overflows_++;
+        }
+        ESP_LOGW(TAG, "RX stalled bytes=%u GDO0=1 pkt=%02x hidden_overflow=%d", bytes, pkt, full);
+        this->rx_recovery_pending_ = true;
+        return full ? RadioHealth::FIFO_OVERFLOW : RadioHealth::STUCK;
+      }
+      this->probing_ = true;
+      this->probe_ms_ = now;
+      this->probe_bytes_ = bytes;
+    } else if (bytes && this->rx_ready_ && !this->rx_ready_->exchange(true)) {
+      this->orphan_drains_++;
+      ESP_LOGD(TAG, "RX rescheduled without pending IRQ bytes=%u", bytes);
+    } else if (!bytes && now - this->last_config_check_ms_ >= 60000) {
+      this->last_config_check_ms_ = now;
+      this->inspect_config_();
+    }
+    return RadioHealth::OK;
   }
-
-  // Anything else unexpected
-  ESP_LOGW(TAG, "Radio watchdog: unexpected MARCSTATE 0x%02x, reinitializing", marc);
-  this->stat_watchdog_recoveries_.fetch_add(1, std::memory_order_relaxed);
-  return RadioHealth::UNRECOVERABLE;
+  if (marcstate_is_transient(marc)) return RadioHealth::OK;
+  this->watchdog_pending_ = true;
+  ESP_LOGW(TAG, "Unexpected MARCSTATE=%02x", marc);
+  return marc == CC1101_MARCSTATE_IDLE ? RadioHealth::STUCK : RadioHealth::UNRECOVERABLE;
 }
 
 void CC1101Driver::recover() {
-  uint8_t marc = this->read_status(CC1101_MARCSTATE) & packet::cc1101_status::MARCSTATE_MASK;
-
-  // Stuck in IDLE — one strobe restarts it
-  if (marc == CC1101_MARCSTATE_IDLE) {
+  const bool rx_only = this->rx_recovery_pending_;
+  this->rx_recovery_pending_ = false;
+  const uint8_t marc = this->read_status_reliable_(CC1101_MARCSTATE);
+  bool ok;
+  if (!rx_only && marc == CC1101_MARCSTATE_IDLE) {
     (void) this->write_cmd(CC1101_SRX);
-    return;
+    ok = this->wait_rx();
+  } else {
+    ok = this->flush_and_rx(!rx_only);
   }
+  if (!ok) {
+    this->rx_failures_++;
+    ESP_LOGE(TAG, "RX recovery failed, previous MARCSTATE=%02x", marc);
+  } else if (rx_only || this->watchdog_pending_) {
+    this->stat_watchdog_recoveries_++;
+    ESP_LOGI(TAG, "Watchdog recovery RX confirmed rx_only=%d", rx_only);
+  }
+  this->watchdog_pending_ = false;
+}
 
-  // Everything else — full flush and RX
-  this->flush_and_rx();
+void CC1101Driver::inspect_config_() {
+  const uint8_t expected[][2] = {
+      {CC1101_IOCFG0, 0x06}, {CC1101_PKTCTRL1, 0x8c}, {CC1101_PKTCTRL0, 0x45},
+      {CC1101_MDMCFG1, 0x52}, {CC1101_MCSM0, 0x18}, {CC1101_MCSM1, 0x3f},
+      {CC1101_FREQ2, this->freq2_}, {CC1101_FREQ1, this->freq1_}, {CC1101_FREQ0, this->freq0_}};
+  for (const auto &reg : expected) {
+    const auto value = this->read_reg(reg[0]);
+    if (value != reg[1] && this->read_reg(reg[0]) == value) {
+      this->config_errors_++;
+      ESP_LOGW(TAG, "Register %02x expected=%02x actual=%02x", reg[0], reg[1], value);
+    }
+  }
+  const auto cal = this->read_reg(CC1101_FSCAL1);
+  ESP_LOGD(TAG, "FSCAL1=%02x", cal);
+  if ((cal & 0x3f) == 0x3f) ESP_LOGW(TAG, "Check PLL calibration FSCAL1=%02x", cal);
+}
+
+void CC1101Driver::log_diagnostics() const {
+  ESP_LOGI(TAG, "DIAG_CC1101 overflow=%u hidden=%u rescheduled=%u recovered=%u failed=%u reg_errors=%u tx_irq=%u tx_fallback=%u",
+           unsigned(this->overflow_count()), unsigned(this->hidden_overflows_.load()), unsigned(this->orphan_drains_.load()),
+           unsigned(this->watchdog_count()), unsigned(this->rx_failures_.load()), unsigned(this->config_errors_.load()),
+           unsigned(this->tx_irq_.load()), unsigned(this->tx_fallback_.load()));
 }
 
 void CC1101Driver::set_frequency_regs(uint8_t f2, uint8_t f1, uint8_t f0) {
@@ -306,26 +350,22 @@ void CC1101Driver::init_registers() {
 
 // ─── TX State Machine ─────────────────────────────────────────────────────
 
-bool CC1101Driver::tx_prepare_for_fsm() {
+bool CC1101Driver::enter_idle_() {
+  this->probing_ = false;
   (void) this->write_cmd(CC1101_SIDLE);
 
-  bool reached_idle = false;
+  uint8_t marcstate = 0;
   for (uint8_t i = 0; i < TX_START_PROOF_POLLS; ++i) {
     esp_rom_delay_us(50);
-    uint8_t marcstate =
-        this->read_status(CC1101_MARCSTATE) & packet::cc1101_status::MARCSTATE_MASK;
-    if (marcstate == CC1101_MARCSTATE_IDLE) {
-      reached_idle = true;
-      break;
-    }
+    marcstate = this->read_status_reliable_(CC1101_MARCSTATE);
+    if (marcstate == CC1101_MARCSTATE_IDLE) return true;
   }
-  if (!reached_idle) {
-    uint8_t marcstate =
-        this->read_status(CC1101_MARCSTATE) & packet::cc1101_status::MARCSTATE_MASK;
-    ESP_LOGW(TAG, "Prepare: SIDLE failed, MARCSTATE=0x%02x", marcstate);
-    return false;
-  }
+  ESP_LOGW(TAG, "SIDLE failed, MARCSTATE=0x%02x", marcstate);
+  return false;
+}
 
+bool CC1101Driver::tx_prepare_for_fsm() {
+  if (!this->enter_idle_()) return false;
   (void) this->write_cmd(CC1101_SFTX);
   esp_rom_delay_us(100);
 
@@ -375,34 +415,34 @@ CC1101Driver::TxDoneCheckResult CC1101Driver::tx_check_done_result_() {
   bool irq_fired = this->tx_done_ != nullptr && this->tx_done_->load(std::memory_order_acquire);
   if (irq_fired) {
     esp_rom_delay_us(50);
-    uint8_t txbytes =
-        this->read_status_reliable_(CC1101_TXBYTES) & packet::cc1101_status::BYTE_COUNT_MASK;
+    uint8_t txbytes = this->read_status_reliable_(CC1101_TXBYTES);
     if (txbytes == 0) {
-      ESP_LOGV(TAG, "TX successful");
+      this->tx_irq_++;
+      ESP_LOGD(TAG, "TX complete (IRQ)");
       return TxDoneCheckResult::Succeeded;
     }
 
     if (this->tx_verify_retry_count_ == 0) {
       ++this->tx_verify_retry_count_;
       esp_rom_delay_us(100);
-      txbytes = this->read_status_reliable_(CC1101_TXBYTES) &
-                packet::cc1101_status::BYTE_COUNT_MASK;
+      txbytes = this->read_status_reliable_(CC1101_TXBYTES);
       if (txbytes == 0) {
-        ESP_LOGV(TAG, "TX successful (after grace)");
+        this->tx_irq_++;
+        ESP_LOGD(TAG, "TX complete (IRQ after grace)");
         return TxDoneCheckResult::Succeeded;
       }
     }
 
-    ESP_LOGE(TAG, "FIFO not empty after TX interrupt, txbytes=%u", txbytes);
+    ESP_LOGE(TAG, "TX interrupt verification failed, TXBYTES=0x%02x", txbytes);
     return TxDoneCheckResult::FailedTxBytesNotEmpty;
   }
 
   uint8_t marcstate = this->read_status(CC1101_MARCSTATE) & packet::cc1101_status::MARCSTATE_MASK;
   if (marcstate == CC1101_MARCSTATE_IDLE || marcstate == CC1101_MARCSTATE_RX) {
-    uint8_t txbytes =
-        this->read_status_reliable_(CC1101_TXBYTES) & packet::cc1101_status::BYTE_COUNT_MASK;
+    uint8_t txbytes = this->read_status_reliable_(CC1101_TXBYTES);
     if (txbytes == 0) {
-      ESP_LOGV(TAG, "TX successful (MARCSTATE fallback)");
+      this->tx_fallback_++;
+      ESP_LOGD(TAG, "TX complete (MARCSTATE fallback)");
       return TxDoneCheckResult::Succeeded;
     }
   }
@@ -437,12 +477,8 @@ Cc1101TxPhaseResult CC1101Driver::tx_return_to_rx_for_fsm() {
   }
 
   uint8_t rxbytes = this->read_status_reliable_(CC1101_RXBYTES);
-  if (rxbytes & packet::cc1101_status::RXBYTES_OVERFLOW_BIT) {
-    ESP_LOGW(TAG, "ReturnToRx: RX FIFO overflow after TX, flushing");
-    this->flush_and_rx();
-  } else if ((rxbytes & packet::cc1101_status::BYTE_COUNT_MASK) > 0) {
-    ESP_LOGV(TAG, "ReturnToRx: RX FIFO has %d byte(s) after TX, preserving for RX drain",
-             rxbytes & packet::cc1101_status::BYTE_COUNT_MASK);
+  // One RX path for completed frames, in-flight packets and overflows.
+  if (rxbytes) {
     if (this->rx_ready_ != nullptr) {
       this->rx_ready_->store(true, std::memory_order_release);
     }
@@ -522,12 +558,8 @@ void CC1101Driver::tx_recover_for_fsm() {
 
 // ─── Radio Control ────────────────────────────────────────────────────────
 
-void CC1101Driver::flush_and_rx() {
-  ESP_LOGVV(TAG, "flush_and_rx");
-
-  // 1. Force IDLE
-  (void) this->write_cmd(CC1101_SIDLE);
-  esp_rom_delay_us(100);
+bool CC1101Driver::flush_and_rx(bool flush_tx) {
+  if (!this->enter_idle_()) return false;
 
   // 2. Clear stale IRQ flags while the radio is definitely idle.
   if (this->rx_ready_) {
@@ -537,20 +569,18 @@ void CC1101Driver::flush_and_rx() {
     this->tx_done_->store(false, std::memory_order_release);
   }
 
-  // 3. Flush both FIFOs
+  // 3. Leave TX untouched for RX-only faults.
   (void) this->write_cmd(CC1101_SFRX);
-  (void) this->write_cmd(CC1101_SFTX);
+  if (flush_tx) (void) this->write_cmd(CC1101_SFTX);
+  const uint8_t remaining = this->read_status_reliable_(CC1101_RXBYTES);
+  if (remaining) ESP_LOGW(TAG, "SFRX verification failed RXBYTES=%02x", remaining);
 
   // 4. Switch software routing back to RX before re-enabling hardware RX.
   // This avoids misrouting a fast post-recovery packet to tx_done_.
   this->RadioDriver::mode_.store(RadioMode::RX, std::memory_order_release);
   (void) this->write_cmd(CC1101_SRX);
 
-  // 5. Verify radio entered RX — caller handles escalation on bad states.
-  uint8_t marc = this->read_status(CC1101_MARCSTATE) & packet::cc1101_status::MARCSTATE_MASK;
-  if (marc != CC1101_MARCSTATE_RX && !marcstate_is_transient(marc)) {
-    ESP_LOGW(TAG, "flush_and_rx: not in RX after SRX, MARCSTATE=0x%02x", marc);
-  }
+  return this->wait_rx() && remaining == 0;
 }
 
 // ─── SPI Communication ───────────────────────────────────────────────────
@@ -662,7 +692,7 @@ uint8_t CC1101Driver::read_status_reliable_(uint8_t addr) {
     a = this->read_status(addr);
     b = this->read_status(addr);
   } while (a != b && ++tries < 10);
-  return a;
+  return a == b ? a : 0xff;
 }
 
 void CC1101Driver::read_buf(uint8_t addr, uint8_t *buf, uint8_t len) {

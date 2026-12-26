@@ -190,6 +190,7 @@ void Elero::setup() {
   }
 
   // Pass ISR flags to driver and initialize
+  this->driver_->set_irq_pin(this->irq_pin_);
   this->driver_->set_irq_flags(&this->rx_ready_, &this->tx_done_);
   if (!this->driver_->init()) {
     ESP_LOGE(TAG, "Radio driver initialization failed");
@@ -268,6 +269,7 @@ void Elero::setup() {
 void Elero::rf_task_func_(void *arg) {
   auto *self = static_cast<Elero *>(arg);
   uint32_t last_stack_check_ms = 0;
+  uint32_t previous_loop_ms = millis();
   bool tx_in_progress = false;
   EleroCommand diagnostic_command{};
 
@@ -282,6 +284,10 @@ void Elero::rf_task_func_(void *arg) {
     }
 
     uint32_t now = millis();
+    const uint32_t gap = now - previous_loop_ms;
+    previous_loop_ms = now;
+    if (gap > self->max_rf_gap_ms_.load(std::memory_order_relaxed))
+      self->max_rf_gap_ms_.store(gap, std::memory_order_relaxed);
 
     auto post_tx_done = [&](const TxResult &r) {
       self->stat_tx_completed_.fetch_add(1, std::memory_order_relaxed);
@@ -655,6 +661,8 @@ bool Elero::set_diagnostic_mode(int mode) {
 }
 
 void Elero::log_diagnostics() const {
+  ESP_LOGI(TAG_RF, "DIAG_RF max_loop_gap_ms=%lu", static_cast<unsigned long>(this->max_rf_gap_ms_.load()));
+  if (this->driver_) this->driver_->log_diagnostics();
   ESP_LOGI(TAG_RF, "DIAG t=%lu mode=%d ready=%u epoch=%lu attempts=%lu completed=%lu cancelled=%lu",
            static_cast<unsigned long>(millis()), this->diagnostic_mode(), this->diagnostic_ready(),
            static_cast<unsigned long>(this->diagnostic_epoch_.load() >> 2),
@@ -681,12 +689,13 @@ void Elero::publish_stats_() {
     return;
   this->last_stats_publish_ms_ = now;
 
-  ESP_LOGD(TAG_RF, "STATS t=%lu tx_ok=%lu tx_fail=%lu rx=%lu rx_drop=%lu fifo_overflow=%lu watchdog=%lu last_rx_age=%lu",
+  ESP_LOGD(TAG_RF, "STATS t=%lu tx_ok=%lu tx_fail=%lu rx=%lu rx_drop=%lu fifo_overflow=%lu watchdog=%lu max_gap_ms=%lu last_rx_age=%lu",
            static_cast<unsigned long>(now), static_cast<unsigned long>(this->stat_tx_success_),
            static_cast<unsigned long>(this->stat_tx_fail_), static_cast<unsigned long>(this->stat_rx_packets_),
            static_cast<unsigned long>(this->stat_rx_drops_.load(std::memory_order_relaxed)),
-           static_cast<unsigned long>(this->stat_fifo_overflows_.load(std::memory_order_relaxed)),
-           static_cast<unsigned long>(this->stat_watchdog_recoveries_.load(std::memory_order_relaxed)),
+           static_cast<unsigned long>(this->diagnostic_fifo_overflows()),
+           static_cast<unsigned long>(this->diagnostic_watchdog_recoveries()),
+           static_cast<unsigned long>(this->max_rf_gap_ms_.load(std::memory_order_relaxed)),
            static_cast<unsigned long>(this->stat_last_rx_ms_ ? now - this->stat_last_rx_ms_ : 0));
 
   if (this->stats_tx_success_)
@@ -700,9 +709,9 @@ void Elero::publish_stats_() {
   if (this->stats_rx_drops_)
     this->stats_rx_drops_->publish_state(this->stat_rx_drops_.load(std::memory_order_relaxed));
   if (this->stats_fifo_overflows_)
-    this->stats_fifo_overflows_->publish_state(this->stat_fifo_overflows_.load(std::memory_order_relaxed));
+    this->stats_fifo_overflows_->publish_state(this->diagnostic_fifo_overflows());
   if (this->stats_watchdog_)
-    this->stats_watchdog_->publish_state(this->stat_watchdog_recoveries_.load(std::memory_order_relaxed));
+    this->stats_watchdog_->publish_state(this->diagnostic_watchdog_recoveries());
   if (this->stats_dispatch_latency_)
     this->stats_dispatch_latency_->publish_state(this->stat_dispatch_latency_us_);
   if (this->stats_queue_transit_)

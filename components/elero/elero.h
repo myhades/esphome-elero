@@ -168,8 +168,8 @@ class Elero : public Component {
   uint32_t diagnostic_tx_fail() const { return stat_tx_fail_; }
   uint32_t diagnostic_rx_packets() const { return stat_rx_packets_; }
   uint32_t diagnostic_rx_drops() const { return stat_rx_drops_.load(); }
-  uint32_t diagnostic_fifo_overflows() const { return stat_fifo_overflows_.load(); }
-  uint32_t diagnostic_watchdog_recoveries() const { return stat_watchdog_recoveries_.load(); }
+  uint32_t diagnostic_fifo_overflows() const { return driver_ ? driver_->overflow_count() : 0; }
+  uint32_t diagnostic_watchdog_recoveries() const { return driver_ ? driver_->watchdog_count() : 0; }
 
   // Runtime only: 0 normal, 1 listen-only, 2 explicit probes without polling.
   // Wait for diagnostic_ready() before starting a measurement window.
@@ -206,7 +206,7 @@ class Elero : public Component {
 
   // ─── RF task-exclusive state (never accessed from main loop after setup) ───
   TxClient *tx_owner_{nullptr};        ///< Current TX owner (for completion callback)
-  uint8_t msg_rx_[CC1101_FIFO_LENGTH]; ///< RX FIFO buffer (RF task only)
+  uint8_t msg_rx_[CC1101_FIFO_LENGTH + 1]; ///< RX FIFO buffer (RF task only)
   uint8_t msg_tx_[CC1101_FIFO_LENGTH]; ///< TX packet buffer (RF task only)
 
   // ─── Atomic state (written by RF task, read by main loop) ──────────────────
@@ -231,8 +231,7 @@ class Elero : public Component {
   // Core 0 atomics (incremented on RF task, read on Core 1)
   std::atomic<uint32_t> stat_tx_recover_{0};
   std::atomic<uint32_t> stat_rx_drops_{0};
-  std::atomic<uint32_t> stat_fifo_overflows_{0};
-  std::atomic<uint32_t> stat_watchdog_recoveries_{0};
+  std::atomic<uint32_t> max_rf_gap_ms_{0};
   std::atomic<uint32_t> stat_tx_attempts_{0};
   std::atomic<uint32_t> stat_tx_completed_{0};
   std::atomic<uint32_t> stat_tx_cancelled_{0};

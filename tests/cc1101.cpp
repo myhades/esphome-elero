@@ -1,0 +1,126 @@
+#include "cc1101_driver.h"
+#include <cassert>
+
+using namespace esphome;
+using namespace esphome::elero;
+using Health = RadioHealth;
+
+struct Fixture : CC1101Driver {
+  std::atomic<bool> ready{false}, done{false};
+  InternalGPIOPin pin;
+  uint8_t buf[65]{};
+
+  Fixture(uint8_t bytes, bool high) {
+    now_ms = 5000;
+    set_irq_flags(&ready, &done);
+    set_irq_pin(&pin);
+    reg[CC1101_MARCSTATE] = CC1101_MARCSTATE_RX;
+    reg[CC1101_RXBYTES] = bytes;
+    pin.high = high;
+    reg[CC1101_PKTSTATUS] = high;
+  }
+
+  Health tick(uint32_t delta = 0) {
+    now_ms += delta;
+    return check_health();
+  }
+};
+
+int main() {
+  // SWRZ020E: 66 and 67 incoming bytes produce the same observable registers.
+  for (uint32_t start : {5000u, 0xfffffff0u}) {
+    Fixture f(0x41, true);
+    now_ms = start;
+    assert(f.tick() == Health::OK && !f.ready);
+    assert(f.tick(49) == Health::OK && f.commands.empty());
+    assert(f.tick(1) == Health::FIFO_OVERFLOW);
+    f.recover();
+    assert((f.commands == std::vector<uint8_t>{CC1101_SIDLE, CC1101_SFRX, CC1101_SRX}));
+    assert(f.overflow_count() == 1 && f.watchdog_count() == 1);
+    f.pin.high = false;
+    f.reg[CC1101_PKTSTATUS] = 0;
+    assert(f.tick(5000) == Health::OK && !f.ready);
+    f.reg[CC1101_RXBYTES] = 33;
+    assert(f.tick(5000) == Health::OK && f.has_data());
+    assert(f.read_fifo(f.buf, sizeof f.buf) == 33);
+    assert(f.commands.size() == 3);
+  }
+  for (int count = 0; count <= 65; ++count) {
+    Fixture f(count, false);
+    assert(f.tick() == Health::OK && f.has_data() == (count > 0));
+    assert(f.read_fifo(f.buf, sizeof f.buf) == count);
+    assert(f.commands.empty());
+  }
+  {
+    Fixture f(33, true);
+    assert(f.read_fifo(f.buf, sizeof f.buf) == 0);
+    assert(f.tick() == Health::OK);
+    f.reg[CC1101_RXBYTES] = 42;
+    assert(f.tick(50) == Health::OK);
+    f.pin.high = false;
+    f.reg[CC1101_PKTSTATUS] = 0;
+    assert(f.tick(1) == Health::OK && f.ready && f.commands.empty());
+  }
+  {
+    // An IRQ between two similar packets breaks the continuous-high interval.
+    Fixture f(33, true);
+    assert(f.tick() == Health::OK);
+    now_ms += 49;
+    assert(f.read_fifo(f.buf, sizeof f.buf) == 0);
+    assert(f.tick(1) == Health::OK && f.commands.empty());
+    assert(f.tick(50) == Health::STUCK);
+    f.recover();
+    assert(f.watchdog_count() == 1 && f.overflow_count() == 0);
+  }
+  {
+    Fixture f(0, false);
+    f.reg[CC1101_MARCSTATE] = CC1101_MARCSTATE_RXFIFO_OFLOW;
+    assert(f.tick() == Health::FIFO_OVERFLOW);
+    f.recover();
+    assert(f.watchdog_count() == 1 && f.overflow_count() == 1);
+  }
+  {
+    Fixture f(0, false);
+    f.reg[CC1101_MARCSTATE] = CC1101_MARCSTATE_IDLE;
+    assert(f.tick() == Health::STUCK);
+    f.recover();
+    assert(f.commands == std::vector<uint8_t>{CC1101_SRX});
+    assert(f.watchdog_count() == 1);
+  }
+  {
+    Fixture f(0, false);
+    assert(f.tick(60000) == Health::OK && f.commands.empty());  // bad config is diagnostic only
+  }
+  for (int failure = 0; failure < 4; ++failure) {
+    Fixture f(0xc1, false);
+    f.fail_idle = failure == 1;
+    f.fail_flush = failure == 2;
+    f.fail_rx = failure == 3;
+    assert(f.tick() == Health::FIFO_OVERFLOW);
+    f.recover();
+    assert(f.watchdog_count() == (failure == 0));
+    if (f.fail_idle) assert(f.commands.size() == 1);
+  }
+  for (auto bytes : {0xff, 66, 65}) {
+    Fixture f(bytes, true);
+    f.unstable = bytes == 65;
+    assert(f.tick() == Health::OK && f.tick(50) == Health::OK);
+    assert(!f.ready && f.commands.empty());
+  }
+  {
+    Fixture f(65, true);
+    f.reg[CC1101_PKTSTATUS] = 0;
+    assert(f.tick() == Health::OK && f.tick(50) == Health::OK);
+    assert(f.commands.empty());
+  }
+  {
+    Fixture f(0xc1, false);
+    f.tx_set_mode_for_fsm(RadioMode::TX);
+    assert(f.tick() == Health::OK && f.commands.empty());
+    assert(f.tx_wait_done_for_fsm() == Cc1101TxPhaseResult::Succeeded);
+    f.done = true;
+    assert(f.tx_wait_done_for_fsm() == Cc1101TxPhaseResult::Succeeded);
+    f.reg[CC1101_TXBYTES] = 0x80;
+    assert(f.tx_wait_done_for_fsm() == Cc1101TxPhaseResult::Failed);
+  }
+}

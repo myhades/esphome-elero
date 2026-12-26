@@ -7,6 +7,7 @@
 /// The Elero hub calls these methods from the RF task (Core 0) only.
 /// Implementations own all SPI state and hardware registers.
 
+#include "esphome/core/gpio.h"
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -43,6 +44,10 @@ enum class RadioHealth : uint8_t {
 class RadioDriver {
  public:
   virtual ~RadioDriver() = default;
+  void set_irq_pin(InternalGPIOPin *pin) { irq_pin_ = pin; }
+  virtual uint32_t overflow_count() const { return 0; }
+  virtual uint32_t watchdog_count() const { return 0; }
+  virtual void log_diagnostics() const {}
 
   // ── Lifecycle ──────────────────────────────────────────────────────────────
 
@@ -134,6 +139,7 @@ class RadioDriver {
   virtual bool irq_rising_edge() const { return false; }  // CC1101 default
 
  protected:
+  InternalGPIOPin *irq_pin_{nullptr};
   std::atomic<RadioMode> mode_{RadioMode::RX};
   bool failed_{false};                    ///< Set when recovery is exhausted
   std::atomic<bool> *rx_ready_{nullptr};  ///< ISR sets when RX packet available

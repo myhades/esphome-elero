@@ -64,6 +64,7 @@ class CC1101Driver : public RadioDriver,
 
   void set_frequency_regs(uint8_t f2, uint8_t f1, uint8_t f0) override;
   void dump_config() override;
+  void log_diagnostics() const override;
   const char *radio_name() const override { return "cc1101"; }
   int rx_sensitivity_dbm() const override { return -104; }
 
@@ -86,8 +87,8 @@ class CC1101Driver : public RadioDriver,
 
   // ── CC1101-specific diagnostics ────────────────────────────────────────────
 
-  uint32_t overflow_count() const { return stat_fifo_overflows_.load(std::memory_order_relaxed); }
-  uint32_t watchdog_count() const { return stat_watchdog_recoveries_.load(std::memory_order_relaxed); }
+  uint32_t overflow_count() const override { return stat_fifo_overflows_.load(std::memory_order_relaxed); }
+  uint32_t watchdog_count() const override { return stat_watchdog_recoveries_.load(std::memory_order_relaxed); }
   uint32_t recover_count() const { return stat_tx_recover_.load(std::memory_order_relaxed); }
 
  private:
@@ -111,7 +112,10 @@ class CC1101Driver : public RadioDriver,
 
   // ── Radio control ──────────────────────────────────────────────────────────
 
-  void flush_and_rx();
+  bool enter_idle_();
+  bool flush_and_rx(bool flush_tx = true);
+  bool gdo_high_() const;
+  void inspect_config_();
   void init_registers();
   void check_radio_health_();
 
@@ -143,6 +147,14 @@ class CC1101Driver : public RadioDriver,
   // ── Health check state ─────────────────────────────────────────────────────
 
   uint32_t last_radio_check_ms_{0};
+  uint32_t last_config_check_ms_{0};
+  uint32_t probe_ms_{0};
+  uint8_t probe_bytes_{0};
+  bool probing_{false};
+  bool watchdog_pending_{false};
+  bool rx_recovery_pending_{false};
+  std::atomic<uint32_t> hidden_overflows_{0}, orphan_drains_{0}, rx_failures_{0};
+  std::atomic<uint32_t> tx_irq_{0}, tx_fallback_{0}, config_errors_{0};
 
   // ── TX timing / recovery escalation ───────────────────────────────────────
 
