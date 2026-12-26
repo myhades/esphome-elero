@@ -209,10 +209,9 @@ void Elero::setup() {
   this->irq_isr_pin_ = this->irq_pin_->to_isr();
   this->irq_pin_->attach_interrupt(Elero::interrupt, this, gpio::INTERRUPT_FALLING_EDGE);
 
-  // Discard any flags raised before the receiver was ready.
-  this->rx_ready_.store(false, std::memory_order_release);
-  this->tx_done_.store(false, std::memory_order_release);
-  this->driver_->recover();  // Clears hardware IRQ flags + re-enters RX
+  // init() already verified RX and PLL lock. Inspect the FIFO once for
+  // a packet that ended before IRQ attachment instead of flushing it.
+  this->rx_ready_.store(true, std::memory_order_release);
 
 #ifdef USE_ESP32
   // ─── Create FreeRTOS queues and spawn RF task on Core 0 ────────────────────
@@ -351,9 +350,6 @@ void Elero::rf_task_func_(void *arg) {
 
     // 3. Drain FIFO if GDO0 interrupt fired (RX mode only — has_data guards this)
     if (self->driver_->has_data()) {
-      // Clear RX flag
-      self->rx_ready_.store(false, std::memory_order_release);
-      // Read FIFO bytes from driver
       size_t count = self->driver_->read_fifo(self->msg_rx_, sizeof(self->msg_rx_));
       if (count > 0) {
         // Parse packets from buffer (same multi-packet logic as before)
@@ -382,7 +378,9 @@ void Elero::rf_task_func_(void *arg) {
         }
         offset_hz = INT32_MIN;
       }
-      self->diagnostic_applied_epoch_.store(epoch);
+      // A failed interrupt change must not advertise a ready capture window.
+      if (self->capture_sync_.load() == capture)
+        self->diagnostic_applied_epoch_.store(epoch);
     }
 
     // 4. Radio health check (only when idle, including short fault probes)
@@ -560,7 +558,7 @@ void Elero::dispatch_packet(const RfPacketInfo &pkt) {
 
 bool Elero::diagnostic_ready() const {
 #ifdef USE_ESP32
-  return this->driver_ && !this->driver_->failed() &&
+  return !this->is_failed() && this->rf_task_handle_ && this->driver_ && !this->driver_->failed() &&
          this->diagnostic_applied_epoch_.load() == this->diagnostic_epoch_.load() &&
          this->tx_done_queue_handle_ != nullptr && uxQueueMessagesWaiting(this->tx_done_queue_handle_) == 0;
 #else

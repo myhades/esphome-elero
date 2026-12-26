@@ -131,6 +131,7 @@ class CC1101Driver : public spi::SPIDevice<spi::BIT_ORDER_MSB_FIRST, spi::CLOCK_
   // ── Radio control ──────────────────────────────────────────────────────────
 
   bool enter_idle_();
+  bool flush_rx_idle_();
   bool flush_and_rx(bool flush_tx = true);
   bool gdo_high_() const;
   bool inspect_config_();
@@ -157,7 +158,6 @@ class CC1101Driver : public spi::SPIDevice<spi::BIT_ORDER_MSB_FIRST, spi::CLOCK_
   Cc1101TxFsm tx_fsm_;
   Cc1101TxTerminalResult tx_terminal_result_{Cc1101TxTerminalResult::None};
   uint32_t tx_state_enter_time_{0};
-  uint8_t tx_verify_retry_count_{0};
   uint8_t tx_buf_[CC1101_FIFO_LENGTH];  ///< Copy of packet for TX
   size_t tx_len_{0};                    ///< Length of data in tx_buf_
 

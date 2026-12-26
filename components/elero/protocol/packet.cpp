@@ -24,7 +24,7 @@ ParseResult parse_packet(const uint8_t *raw, size_t raw_len) {
   }
 
   // Check we have enough data for header (need at least FIRST_DEST bytes for basic header)
-  if (raw_len != r.length + PACKET_TOTAL_OVERHEAD || r.length + 1U < pkt_offset::FIRST_DEST) {
+  if (raw_len != size_t(r.length) + PACKET_TOTAL_OVERHEAD || r.length + 1U < pkt_offset::FIRST_DEST) {
     r.reject_reason = "invalid_length";
     return r;
   }

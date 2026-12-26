@@ -1,5 +1,6 @@
 #pragma once
 #include "driver/cc1101.h"
+#include <atomic>
 #include <cassert>
 #include <cstddef>
 #include <vector>
@@ -39,6 +40,9 @@ template<int...> struct SPIDevice {
   uint8_t reg[64]{}, address{}, pa[8]{}, pos{};
   bool fail_sres{}, bad_pa{}, selected{}, writing{};
   unsigned busy_after_reset{}, failed_calibrations{};
+  bool short_write{}, reject_stx{};
+  std::atomic<bool> *end_rx_during_count{};
+  unsigned count_reads{};
   bool fail_idle{}, fail_rx{}, fail_flush{}, unstable{};
   std::vector<uint8_t> commands;
   void spi_setup() {}
@@ -56,7 +60,10 @@ template<int...> struct SPIDevice {
   void write_byte(uint8_t value) {
     assert(selected);
     if (!writing) address = value & 0x3f;
-    else if (address == CC1101_PATABLE) pa[pos++] = value;
+    else if (address == CC1101_TXFIFO) {
+      if (!short_write || pos != 0) ++reg[CC1101_TXBYTES];
+      ++pos;
+    } else if (address == CC1101_PATABLE) pa[pos++] = value;
     else {
       assert(address != CC1101_FSTEST && address != CC1101_AGCTEST && address != CC1101_PTEST);
       reg[address] = value;
@@ -66,6 +73,12 @@ template<int...> struct SPIDevice {
     assert(selected);
     if (address == CC1101_PATABLE) return bad_pa ? 0 : pa[pos++];
     if (unstable && (address == CC1101_FREQEST || address == CC1101_RXBYTES)) return reg[address] ^= 1;
+    if (address == CC1101_RXBYTES && end_rx_during_count && ++count_reads == 2) {
+      const auto partial = reg[address];
+      reg[address] = 32;
+      end_rx_during_count->store(true);
+      return partial;
+    }
     if (address == CC1101_RXFIFO) {
       assert(reg[CC1101_RXBYTES] > 0);
       return reg[CC1101_RXBYTES]--;
@@ -96,7 +109,14 @@ template<int...> struct SPIDevice {
       assert(reg[CC1101_MARCSTATE] == CC1101_MARCSTATE_IDLE);
       if (!fail_flush) reg[CC1101_RXBYTES] = 0;
     }
-    if (cmd == CC1101_STX) reg[CC1101_MARCSTATE] = CC1101_MARCSTATE_TX;
+    if (cmd == CC1101_SFTX) {
+      assert(reg[CC1101_MARCSTATE] == CC1101_MARCSTATE_IDLE);
+      reg[CC1101_TXBYTES] = 0;
+    }
+    if (cmd == CC1101_STX && !reject_stx) {
+      reg[CC1101_MARCSTATE] = CC1101_MARCSTATE_TX;
+      reg[CC1101_TXBYTES] = 0;
+    }
     if (cmd == CC1101_SRX && !fail_rx) {
       reg[CC1101_MARCSTATE] = CC1101_MARCSTATE_RX;
       reg[CC1101_FSCAL1] = failed_calibrations ? 0x3f : 0x22;

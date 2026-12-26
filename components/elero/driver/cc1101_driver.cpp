@@ -18,6 +18,7 @@ static const char *const TAG = "elero.cc1101";
 // independently of ESP CPU frequency, SPI clock and FreeRTOS ticks.
 namespace {
 constexpr uint32_t XTAL_HZ = 26000000;
+constexpr uint8_t GDO_PACKET = 0x06;  // Sync to end of packet, reset default is 0x3f.
 constexpr uint8_t SYNC1 = 0xD3, SYNC0 = 0x91;
 constexpr uint8_t MDMCFG2 = 0x13;  // GFSK, 30/32 sync bits
 constexpr uint8_t MDMCFG1 = 0x52;  // 12-byte TX preamble
@@ -218,17 +219,19 @@ bool CC1101Driver::defer_tx(uint32_t now) {
 }
 
 size_t CC1101Driver::read_fifo(uint8_t *buf, size_t max_len) {
-  const uint8_t bytes = this->read_status_reliable_(CC1101_RXBYTES);
-  // An intervening IRQ invalidates any previous stuck-high observation.
+  // A new EOP after this point must remain pending, even if the task was
+  // servicing an earlier frame. Never sample a partial count during sync.
+  if (this->rx_ready_) this->rx_ready_->store(false, std::memory_order_release);
   this->probing_ = false;
-  // A second packet can already be in progress when the task services the first IRQ.
-  // Never clamp overflow, unstable SPI or the extra prefetch byte to 64.
-  if (bytes > CC1101_FIFO_LENGTH + 1 || bytes > max_len || this->gdo_high_()) {
-    this->last_radio_check_ms_ = millis() - RADIO_WATCHDOG_INTERVAL;
-    return 0;
+  if (!this->gdo_high_()) {
+    const uint8_t bytes = this->read_status_reliable_(CC1101_RXBYTES);
+    if (bytes <= CC1101_FIFO_LENGTH + 1 && bytes <= max_len && !this->gdo_high_() && !this->has_data()) {
+      if (!bytes || this->read_buf(CC1101_RXFIFO, buf, bytes)) return bytes;
+    }
   }
-  if (bytes && !this->read_buf(CC1101_RXFIFO, buf, bytes)) return 0;
-  return bytes;
+  // An in-flight frame, overflow or failed SPI read needs a fresh snapshot.
+  this->last_radio_check_ms_ = millis() - RADIO_WATCHDOG_INTERVAL;
+  return 0;
 }
 
 void CC1101Driver::read_rx_offset(int32_t &hz) {
@@ -262,15 +265,20 @@ RadioHealth CC1101Driver::check_health() {
   const uint8_t marc = this->read_status_reliable_(CC1101_MARCSTATE);
   const uint8_t bytes = this->read_status_reliable_(CC1101_RXBYTES);
   const bool high = this->gdo_high_();
+  // A falling edge can occur between the GPIO and SPI samples. Only a
+  // persistent disagreement without a completed frame requires recovery.
+  const bool check_sync = marc == CC1101_MARCSTATE_RX && high && !(bytes & 0x80);
+  const uint8_t pkt = check_sync ? this->read_status_reliable_(CC1101_PKTSTATUS) : 0;
+  const bool mismatch = check_sync && (pkt == 0xff || !(pkt & 1)) && this->gdo_high_() && !this->has_data();
   // Ignore a single transition or incoherent SPI sample, never an indefinite stall.
   const bool invalid = marc == 0 || marc > CC1101_MARCSTATE_TXFIFO_UFLOW ||
                        (bytes & 0x7f) > CC1101_FIFO_LENGTH + 1;
-  if (invalid || (marcstate_is_transient(marc) && !(bytes & 0x80))) {
+  if (invalid || mismatch || (marcstate_is_transient(marc) && !(bytes & 0x80))) {
     if (!this->suspect_) {
       this->suspect_ = true;
       return RadioHealth::OK;
     }
-    ESP_LOGW(TAG, "Persistent invalid or transitional state marc=%02x bytes=%02x", marc, bytes);
+    ESP_LOGW(TAG, "Unstable radio marc=%02x bytes=%02x GDO0=%d pkt=%02x", marc, bytes, high, pkt);
     this->suspect_ = false;
     return RadioHealth::STUCK;
   }
@@ -285,11 +293,7 @@ RadioHealth CC1101Driver::check_health() {
     if (high) {
       // TI SWRZ020E p.8: RX can wedge with 65 bytes, no overflow flag and
       // no falling edge. Recheck after more than a full packet airtime.
-      const uint8_t pkt = this->read_status_reliable_(CC1101_PKTSTATUS);
-      if (pkt == 0xff || !(pkt & 1)) {
-        ESP_LOGW(TAG, "GDO0 mismatch pin=%d pkt=%02x", high, pkt);
-        return RadioHealth::OK;
-      }
+      if (!this->gdo_high_() || this->has_data()) return RadioHealth::OK;
       if (confirming && bytes == this->probe_bytes_) {
         const bool full = bytes == CC1101_FIFO_LENGTH + 1;
         if (full) {
@@ -354,7 +358,7 @@ void CC1101Driver::recover() {
 bool CC1101Driver::inspect_config_() {
   bool valid = true;
   const uint8_t expected[][2] = {
-      {CC1101_IOCFG0, 0x06}, {CC1101_PKTCTRL1, PKTCTRL1}, {CC1101_PKTCTRL0, 0x45},
+      {CC1101_IOCFG0, GDO_PACKET}, {CC1101_PKTCTRL1, PKTCTRL1}, {CC1101_PKTCTRL0, 0x45},
       {CC1101_MDMCFG4, MDMCFG4}, {CC1101_MDMCFG3, MDMCFG3}, {CC1101_PKTLEN, CC1101_MAX_BODY},
       {CC1101_SYNC1, SYNC1}, {CC1101_SYNC0, SYNC0}, {CC1101_MDMCFG2, MDMCFG2}, {CC1101_FOCCFG, FOCCFG},
       {CC1101_MDMCFG1, MDMCFG1}, {CC1101_MCSM0, 0x18}, {CC1101_MCSM1, 0x3f},
@@ -482,7 +486,7 @@ bool CC1101Driver::init_registers() {
       {CC1101_AGCCTRL2, 0xC7}, {CC1101_AGCCTRL1, 0x00}, {CC1101_AGCCTRL0, 0xB2},
       {CC1101_FSCAL3, 0xEA}, {CC1101_FSCAL2, 0x2A}, {CC1101_FSCAL1, 0x00},
       {CC1101_FSCAL0, 0x1F}, {CC1101_TEST2, 0x81},
-      {CC1101_TEST1, 0x35}, {CC1101_TEST0, 0x09}, {CC1101_IOCFG0, 0x06},
+      {CC1101_TEST1, 0x35}, {CC1101_TEST0, 0x09}, {CC1101_IOCFG0, GDO_PACKET},
       {CC1101_PKTCTRL1, PKTCTRL1}, {CC1101_PKTCTRL0, 0x45}, {CC1101_ADDR, 0x00},
       {CC1101_PKTLEN, CC1101_MAX_BODY}, {CC1101_SYNC1, SYNC1}, {CC1101_SYNC0, SYNC0},
   };
@@ -516,12 +520,20 @@ bool CC1101Driver::enter_idle_() {
 }
 
 bool CC1101Driver::tx_prepare_for_fsm() {
+  // defer_tx() yields to RX for one maximum frame. If sync is still
+  // asserted, SIDLE can leave partial data ahead of the next response.
+  const bool interrupted_rx = this->gdo_high_();
   if (!this->enter_idle_()) return false;
+  // A radio-only reset can happen before the next health deadline.
+  // Never send using the power-on register image.
+  if (this->read_reg(CC1101_IOCFG0) != GDO_PACKET) return false;
+  if (interrupted_rx && !this->flush_rx_idle_()) return false;
   if (!this->write_cmd(CC1101_SFTX)) return false;
   esp_rom_delay_us(100);
 
-  if (!this->write_burst(CC1101_TXFIFO, this->tx_buf_, static_cast<uint8_t>(this->tx_len_))) {
-    ESP_LOGW(TAG, "Prepare: FIFO write failed");
+  if (!this->write_burst(CC1101_TXFIFO, this->tx_buf_, static_cast<uint8_t>(this->tx_len_)) ||
+      this->read_status_reliable_(CC1101_TXBYTES) != this->tx_len_) {
+    ESP_LOGW(TAG, "Prepare: FIFO write verification failed");
     return false;
   }
 
@@ -560,39 +572,27 @@ Cc1101TxPhaseResult CC1101Driver::tx_wait_done_for_fsm() {
 }
 
 CC1101Driver::TxDoneCheckResult CC1101Driver::tx_check_done_result_() {
-  bool irq_fired = this->tx_done_ != nullptr && this->tx_done_->load(std::memory_order_acquire);
-  if (irq_fired) {
-    esp_rom_delay_us(50);
-    uint8_t txbytes = this->read_status_reliable_(CC1101_TXBYTES);
-    if (txbytes == 0) {
-      this->tx_irq_++;
-      ESP_LOGD(TAG, "TX complete (IRQ)");
-      return TxDoneCheckResult::Succeeded;
-    }
-
-    if (this->tx_verify_retry_count_ == 0) {
-      ++this->tx_verify_retry_count_;
+  const bool irq = this->tx_done_ && this->tx_done_->load(std::memory_order_acquire);
+  if (irq) esp_rom_delay_us(50);
+  // A late RX edge can race with the switch to TX. Even an empty FIFO
+  // cannot prove that the final bits have left the modulator (SWRZ020E p.10).
+  const uint8_t marc = this->read_status_reliable_(CC1101_MARCSTATE);
+  if (marc == CC1101_MARCSTATE_TXFIFO_UFLOW) return TxDoneCheckResult::FailedTxBytesNotEmpty;
+  const bool ended = marc == CC1101_MARCSTATE_IDLE || marc == CC1101_MARCSTATE_RX;
+  const bool switching = marc == CC1101_MARCSTATE_TX_END || marc == CC1101_MARCSTATE_TXRX_SWITCH;
+  if (ended || (irq && switching)) {
+    uint8_t bytes = this->read_status_reliable_(CC1101_TXBYTES);
+    if (bytes != 0) {
       esp_rom_delay_us(100);
-      txbytes = this->read_status_reliable_(CC1101_TXBYTES);
-      if (txbytes == 0) {
-        this->tx_irq_++;
-        ESP_LOGD(TAG, "TX complete (IRQ after grace)");
-        return TxDoneCheckResult::Succeeded;
+      bytes = this->read_status_reliable_(CC1101_TXBYTES);
+      if (bytes != 0) {
+        ESP_LOGE(TAG, "TX verification failed, TXBYTES=0x%02x", bytes);
+        return TxDoneCheckResult::FailedTxBytesNotEmpty;
       }
     }
-
-    ESP_LOGE(TAG, "TX interrupt verification failed, TXBYTES=0x%02x", txbytes);
-    return TxDoneCheckResult::FailedTxBytesNotEmpty;
-  }
-
-  uint8_t marcstate = this->read_status_reliable_(CC1101_MARCSTATE);
-  if (marcstate == CC1101_MARCSTATE_IDLE || marcstate == CC1101_MARCSTATE_RX) {
-    uint8_t txbytes = this->read_status_reliable_(CC1101_TXBYTES);
-    if (txbytes == 0) {
-      this->tx_fallback_++;
-      ESP_LOGD(TAG, "TX complete (MARCSTATE fallback)");
-      return TxDoneCheckResult::Succeeded;
-    }
+    if (irq) this->tx_irq_++;
+    else this->tx_fallback_++;
+    return TxDoneCheckResult::Succeeded;
   }
 
   uint32_t elapsed = millis() - this->tx_state_enter_time_;
@@ -638,11 +638,8 @@ Cc1101TxPhaseResult CC1101Driver::tx_return_to_rx_for_fsm() {
   return Cc1101TxPhaseResult::Succeeded;
 }
 
-void CC1101Driver::tx_on_state_enter_for_fsm(Cc1101TxState state, uint32_t now) {
+void CC1101Driver::tx_on_state_enter_for_fsm(Cc1101TxState, uint32_t now) {
   this->tx_state_enter_time_ = now;
-  if (state != Cc1101TxState::WaitTxDone) {
-    this->tx_verify_retry_count_ = 0;
-  }
 }
 
 void CC1101Driver::tx_set_terminal_result_for_fsm(Cc1101TxTerminalResult result) {
@@ -663,27 +660,20 @@ void CC1101Driver::tx_recover_for_fsm() {
 
 // ─── Radio Control ────────────────────────────────────────────────────────
 
+bool CC1101Driver::flush_rx_idle_() {
+  if (this->rx_ready_) this->rx_ready_->store(false, std::memory_order_release);
+  return this->write_cmd(CC1101_SFRX) && this->read_status_reliable_(CC1101_RXBYTES) == 0;
+}
+
 bool CC1101Driver::flush_and_rx(bool flush_tx) {
-  if (!this->enter_idle_()) return false;
+  if (!this->enter_idle_() || this->read_reg(CC1101_IOCFG0) != GDO_PACKET) return false;
+  if (this->tx_done_) this->tx_done_->store(false, std::memory_order_release);
+  if (!this->flush_rx_idle_()) return false;
+  if (flush_tx && !this->write_cmd(CC1101_SFTX)) return false;
 
-  // 2. Clear stale IRQ flags while the radio is definitely idle.
-  if (this->rx_ready_) {
-    this->rx_ready_->store(false, std::memory_order_release);
-  }
-  if (this->tx_done_) {
-    this->tx_done_->store(false, std::memory_order_release);
-  }
-
-  // 3. Leave TX untouched for RX-only faults.
-  const bool rx_flushed = this->write_cmd(CC1101_SFRX);
-  const bool tx_flushed = !flush_tx || this->write_cmd(CC1101_SFTX);
-  const uint8_t remaining = this->read_status_reliable_(CC1101_RXBYTES);
-  if (remaining) ESP_LOGW(TAG, "SFRX verification failed RXBYTES=%02x", remaining);
-
-  // 4. Switch software routing back to RX before re-enabling hardware RX.
-  // This avoids misrouting a fast post-recovery packet to tx_done_.
+  // Route the first post-recovery packet to RX before issuing SRX.
   this->mode_.store(RadioMode::RX, std::memory_order_release);
-  return this->write_cmd(CC1101_SRX) && this->wait_rx() && rx_flushed && tx_flushed && remaining == 0;
+  return this->write_cmd(CC1101_SRX) && this->wait_rx();
 }
 
 // ─── SPI Communication ───────────────────────────────────────────────────

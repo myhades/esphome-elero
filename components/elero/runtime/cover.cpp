@@ -195,8 +195,9 @@ void YamlCover::on_packet(const RfPacketInfo &frame) {
       state_ = cover_sm::on_command(state_, command, now, timing_);
       confirmed_ = false;
       reason_ = "observed_remote_command";
+      // A matched physical STOP supersedes local travel retries too.
       if (command == packet::command::STOP)
-        target_ = cover_sm::NO_TARGET;
+        cancel_pending();
     }
   }
   publish_(now);

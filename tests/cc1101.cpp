@@ -16,6 +16,7 @@ struct Fixture : CC1101Driver {
     prepare_spi(&clk, &si, &miso);
     set_irq_flags(&ready, &done);
     set_irq_pin(&pin);
+    reg[CC1101_IOCFG0] = 0x06;
     reg[CC1101_MARCSTATE] = CC1101_MARCSTATE_RX;
     reg[CC1101_RXBYTES] = bytes;
     pin.high = high;
@@ -32,6 +33,54 @@ void test_frames();
 
 int main() {
   test_frames();
+  {
+    // The CC1101 alone reset between two watchdog deadlines.
+    Fixture f(0, false);
+    f.set_freq0(0xc0);
+    assert(f.init());
+    f.commands.clear();
+    f.reg[CC1101_MARCSTATE] = CC1101_MARCSTATE_IDLE;
+    f.reg[CC1101_IOCFG0] = 0x3f;
+    f.reg[CC1101_FREQ0] = 0;
+    uint8_t frame[28] = {27};
+    assert(!f.load_and_transmit(frame, sizeof frame));
+    for (auto cmd : f.commands) assert(cmd != CC1101_STX);
+    assert(!f.failed() && f.reg[CC1101_FREQ0] == 0xc0 && f.reg[CC1101_IOCFG0] == 6);
+    assert(f.mode() == RadioMode::RX && f.reg[CC1101_MARCSTATE] == CC1101_MARCSTATE_RX);
+  }
+  {
+    Fixture f(0, false);
+    uint8_t frame[28] = {27};
+    f.short_write = true;
+    assert(!f.load_and_transmit(frame, sizeof frame));
+    for (auto cmd : f.commands) assert(cmd != CC1101_STX);
+    assert(!f.failed() && f.reg[CC1101_TXBYTES] == 0 && f.mode() == RadioMode::RX);
+    f.short_write = false;
+    f.reject_stx = true;
+    assert(!f.load_and_transmit(frame, sizeof frame));
+    assert(!f.failed() && f.reg[CC1101_TXBYTES] == 0 && f.mode() == RadioMode::RX);
+  }
+  {
+    // A previous IRQ can wake the task while another packet is in flight.
+    Fixture f(29, true);
+    f.end_rx_during_count = &f.ready;
+    assert(f.read_fifo(f.buf, sizeof f.buf) == 0 && f.read_bursts == 0);
+    assert(f.count_reads == 0);
+    // An EOP between sampling RXBYTES and reading the FIFO invalidates
+    // the count, even if the pin is already low again.
+    f.pin.high = false;
+    assert(f.read_fifo(f.buf, sizeof f.buf) == 0 && f.has_data() && f.read_bursts == 0);
+    assert(f.read_fifo(f.buf, sizeof f.buf) == 32 && !f.has_data());
+  }
+  {
+    // An urgent TX interrupting a wedged RX must not leave a partial frame
+    // at the front of the FIFO for the motor's next response.
+    Fixture f(65, true);
+    uint8_t frame[28] = {27};
+    assert(f.defer_tx(now_ms) && !f.defer_tx(now_ms + 8));
+    assert(f.load_and_transmit(frame, sizeof frame));
+    assert(f.reg[CC1101_RXBYTES] == 0);
+  }
   {
     Fixture f(0, true);
     int32_t hz = INT32_MIN;
@@ -161,7 +210,7 @@ int main() {
     assert(f.read_fifo(f.buf, sizeof f.buf) == 33);
     assert(f.commands.size() == 3);
   }
-  for (int count = 0; count <= 65; ++count) {
+  for (size_t count = 0; count <= 65; ++count) {
     Fixture f(count, false);
     assert(f.tick() == Health::OK && f.has_data() == (count > 0));
     assert(f.read_fifo(f.buf, sizeof f.buf) == count);
@@ -234,6 +283,29 @@ int main() {
     assert(f.init() == (misses < 3));
     assert(f.commands.size() <= 6);
   }
+  for (uint8_t remaining : {0, 12}) {
+    Fixture f(0, false);
+    uint8_t frame[28] = {27};
+    assert(f.load_and_transmit(frame, sizeof frame));
+    f.reg[CC1101_TXBYTES] = remaining;
+    f.done = true;  // Late edge while TX is still on air.
+    assert(f.poll_tx() == TxPollResult::PENDING);
+    assert(f.mode() == RadioMode::TX && f.reg[CC1101_MARCSTATE] == CC1101_MARCSTATE_TX);
+    f.reg[CC1101_TXBYTES] = 0;
+    f.reg[CC1101_MARCSTATE] = CC1101_MARCSTATE_RX;
+    assert(f.poll_tx() == TxPollResult::SUCCESS && f.recover_count() == 0);
+  }
+  {
+    Fixture f(0, false);
+    uint8_t frame[28] = {27};
+    assert(f.load_and_transmit(frame, sizeof frame));
+    f.reg[CC1101_TXBYTES] = 12;
+    f.done = true;
+    assert(f.poll_tx() == TxPollResult::PENDING);
+    now_ms += 51;
+    assert(f.poll_tx() == TxPollResult::FAILED && f.recover_count() == 1);
+    assert(!f.failed() && f.reg[CC1101_MARCSTATE] == CC1101_MARCSTATE_RX);
+  }
   for (bool irq : {false, true}) {
     for (auto calibration : {0x22, 0x3f, 0xff}) {
       Fixture f(0, false);
@@ -281,6 +353,9 @@ int main() {
     f.reg[CC1101_PKTSTATUS] = 0;
     assert(f.tick() == Health::OK && f.tick(50) == Health::OK);
     assert(f.commands.empty());
+    assert(f.tick(9950) == Health::STUCK);
+    f.recover();
+    assert(f.reg[CC1101_RXBYTES] == 0 && !f.failed());
   }
   {
     Fixture f(0xc1, false);
