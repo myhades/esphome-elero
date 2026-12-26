@@ -182,6 +182,7 @@ class Elero : public Component {
   // Wait for diagnostic_ready() before starting a measurement window.
   bool set_diagnostic_mode(int mode);
   int diagnostic_mode() const { return diagnostic_epoch_.load() & 3U; }
+  bool normal_control_enabled() const { return diagnostic_mode() == 0 && driver_ && !driver_->failed(); }
   bool diagnostic_ready() const;
   bool diagnostic_tx_allowed(bool explicit_probe) const;
   void log_diagnostics() const;

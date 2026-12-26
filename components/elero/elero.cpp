@@ -66,6 +66,15 @@ void Elero::loop() {
 
   uint32_t now = millis();
 
+  if (this->driver_->failed()) {
+    if (!this->status_has_error()) {
+      this->status_set_error();
+      if (this->registry_) this->registry_->cancel_pending_for_diagnostics();
+    }
+  } else if (this->status_has_error()) {
+    this->status_clear_error();
+  }
+
   // 3. Registry loop (state machines, command queues, adapter loops)
   if (this->registry_ != nullptr) {
     this->registry_->loop(now);
@@ -294,12 +303,20 @@ void Elero::rf_task_func_(void *arg) {
   };
 
   for (;;) {
-    // If driver signaled unrecoverable failure, stop all radio operations.
-    // Only feed watchdog and yield — the hub's loop() will see failed() and
-    // can mark_failed() on the ESPHome component.
     if (self->driver_->failed()) {
+      // A failed SRES leaves the IRQ masked. Do not replay old commands
+      // when the bus returns. Retry only on the normal health deadline.
+      burst.remaining = 0;
       if (watched) esp_task_wdt_reset();
-      ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(1000));
+      const uint32_t remaining = self->driver_->next_health_ms(millis());
+      if (remaining == 0) {
+        xQueueReset(self->tx_queue_handle_);
+        self->driver_->recover();
+      } else {
+        const auto sleep_ms = std::min(FEED_MS, remaining);
+        ulTaskNotifyTake(pdTRUE, std::max<TickType_t>(1, pdMS_TO_TICKS(sleep_ms)));
+      }
+      previous_loop_ms = millis();
       continue;
     }
 
@@ -651,7 +668,8 @@ bool Elero::send_raw_command(uint32_t dst_addr, uint32_t src_addr, uint8_t chann
 
 bool Elero::diagnostic_ready() const {
 #ifdef USE_ESP32
-  return this->diagnostic_applied_epoch_.load() == this->diagnostic_epoch_.load() &&
+  return this->driver_ && !this->driver_->failed() &&
+         this->diagnostic_applied_epoch_.load() == this->diagnostic_epoch_.load() &&
          this->tx_done_queue_handle_ != nullptr && uxQueueMessagesWaiting(this->tx_done_queue_handle_) == 0;
 #else
   return false;

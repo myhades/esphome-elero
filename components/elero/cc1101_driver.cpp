@@ -21,7 +21,9 @@ constexpr uint32_t XTAL_HZ = 26000000;
 constexpr uint8_t SYNC1 = 0xD3, SYNC0 = 0x91;
 constexpr uint8_t MDMCFG2 = 0x13;  // GFSK, 30/32 sync bits
 constexpr uint8_t MDMCFG1 = 0x52;  // 12-byte TX preamble
-constexpr uint8_t PKTCTRL1 = 0x8C; // PQT=4, CRC auto-flush, append status
+// SWRS061I 15.3.3: CRC_AUTOFLUSH discards the entire FIFO, including a
+// previous good packet in continuous RX. Check each appended CRC_OK instead.
+constexpr uint8_t PKTCTRL1 = 0x84; // PQT=4, append status
 // This motor repeatedly reached +18 FREQEST steps at the BW/8 limit.
 // Give RX tracking BW/4 headroom without changing the RF center or TX.
 constexpr uint8_t FOCCFG = 0x1E;
@@ -143,8 +145,8 @@ bool CC1101Driver::reset() {
 }
 
 bool CC1101Driver::load_and_transmit(const uint8_t *pkt_buf, size_t len) {
-  if (!this->tx_fsm_.is_idle()) {
-    ESP_LOGW(TAG, "TX start rejected: FSM busy");
+  if (this->failed() || !this->tx_fsm_.is_idle()) {
+    ESP_LOGW(TAG, "TX start rejected: radio unavailable or busy");
     return false;
   }
 
@@ -262,10 +264,19 @@ RadioHealth CC1101Driver::check_health() {
   const uint8_t marc = this->read_status_reliable_(CC1101_MARCSTATE);
   const uint8_t bytes = this->read_status_reliable_(CC1101_RXBYTES);
   const bool high = this->gdo_high_();
-  if (marc == 0 || marc > CC1101_MARCSTATE_TXFIFO_UFLOW || (bytes & 0x7f) > CC1101_FIFO_LENGTH + 1) {
-    ESP_LOGW(TAG, "Invalid SPI sample marc=%02x bytes=%02x", marc, bytes);
-    return RadioHealth::OK;
+  // Ignore a single transition or incoherent SPI sample, never an indefinite stall.
+  const bool invalid = marc == 0 || marc > CC1101_MARCSTATE_TXFIFO_UFLOW ||
+                       (bytes & 0x7f) > CC1101_FIFO_LENGTH + 1;
+  if (invalid || (marcstate_is_transient(marc) && !(bytes & 0x80))) {
+    if (!this->suspect_) {
+      this->suspect_ = true;
+      return RadioHealth::OK;
+    }
+    ESP_LOGW(TAG, "Persistent invalid or transitional state marc=%02x bytes=%02x", marc, bytes);
+    this->suspect_ = false;
+    return RadioHealth::STUCK;
   }
+  this->suspect_ = false;
   if (marc == CC1101_MARCSTATE_RXFIFO_OFLOW || (bytes & packet::cc1101_status::RXBYTES_OVERFLOW_BIT)) {
     ESP_LOGW(TAG, "RX overflow marc=%02x bytes=%02x GDO0=%d", marc, bytes, high);
     this->stat_fifo_overflows_++;
@@ -276,8 +287,8 @@ RadioHealth CC1101Driver::check_health() {
     if (high) {
       // TI SWRZ020E p.8: RX can wedge with 65 bytes, no overflow flag and
       // no falling edge. Recheck after more than a full packet airtime.
-      const uint8_t pkt = this->read_status(CC1101_PKTSTATUS);
-      if (!(pkt & 1)) {
+      const uint8_t pkt = this->read_status_reliable_(CC1101_PKTSTATUS);
+      if (pkt == 0xff || !(pkt & 1)) {
         ESP_LOGW(TAG, "GDO0 mismatch pin=%d pkt=%02x", high, pkt);
         return RadioHealth::OK;
       }
@@ -297,19 +308,22 @@ RadioHealth CC1101Driver::check_health() {
     } else if (bytes && this->rx_ready_ && !this->rx_ready_->exchange(true)) {
       this->orphan_drains_++;
       ESP_LOGD(TAG, "RX rescheduled without pending IRQ bytes=%u", bytes);
-    } else if (!bytes && this->pll_unlocked_()) {
+    } else if (!bytes && !this->pll_locked_()) {
       this->watchdog_pending_ = true;
       return RadioHealth::STUCK;
     }
     return RadioHealth::OK;
   }
-  if (marcstate_is_transient(marc)) return RadioHealth::OK;
   this->watchdog_pending_ = true;
   ESP_LOGW(TAG, "Unexpected MARCSTATE=%02x", marc);
   return marc == CC1101_MARCSTATE_IDLE ? RadioHealth::STUCK : RadioHealth::UNRECOVERABLE;
 }
 
 void CC1101Driver::recover() {
+  if (this->failed()) {
+    this->reinitialize_();
+    return;
+  }
   const bool rx_only = this->rx_recovery_pending_;
   this->rx_recovery_pending_ = false;
   const uint8_t marc = this->read_status_reliable_(CC1101_MARCSTATE);
@@ -322,13 +336,16 @@ void CC1101Driver::recover() {
     }
     ok = this->enter_idle_() && this->write_cmd(CC1101_SRX) && this->wait_rx();
   } else if (!rx_only && marc == CC1101_MARCSTATE_IDLE) {
-    ok = this->write_cmd(CC1101_SRX) && this->wait_rx();
+    // A standalone CC1101 reset also leaves IDLE, with GDO0 outputting a clock.
+    // Entering RX with the power-on register image would silently lose Elero.
+    ok = this->inspect_config_() && this->write_cmd(CC1101_SRX) && this->wait_rx();
   } else {
     ok = this->flush_and_rx(!rx_only);
   }
   if (!ok) {
     this->rx_failures_++;
     ESP_LOGE(TAG, "RX recovery failed, previous MARCSTATE=%02x", marc);
+    this->reinitialize_();
   } else if (rx_only || this->watchdog_pending_) {
     this->stat_watchdog_recoveries_++;
     ESP_LOGI(TAG, "Watchdog recovery RX confirmed rx_only=%d", rx_only);
@@ -355,12 +372,14 @@ bool CC1101Driver::inspect_config_() {
   return valid;
 }
 
-bool CC1101Driver::pll_unlocked_() {
+bool CC1101Driver::pll_locked_() {
   // TI SWRZ020E p.3: check after calibration, never against the startup value.
-  // An SPI error (0xff) is not evidence of PLL unlock.
-  if (this->read_reg(CC1101_FSCAL1) != 0x3f || this->read_reg(CC1101_FSCAL1) != 0x3f) return false;
-  ESP_LOGW(TAG, "PLL calibration failed (FSCAL1=3f)");
-  return true;
+  // FSCAL1 is six bits. A bus failure (0xff) cannot prove lock either.
+  for (int i = 0; i < 2; ++i) {
+    if (this->read_reg(CC1101_FSCAL1) < 0x3f) return true;
+  }
+  ESP_LOGW(TAG, "PLL lock could not be verified");
+  return false;
 }
 
 void CC1101Driver::log_diagnostics() const {
@@ -430,6 +449,8 @@ bool CC1101Driver::reinitialize_() {
   const auto pin = static_cast<gpio_num_t>(this->irq_pin_->get_pin());
   gpio_intr_disable(pin);
 #endif
+  this->waiting_for_rx_ = this->suspect_ = this->probing_ = false;
+  this->last_radio_check_ms_ = millis();
   const bool ok = this->reset() && this->init_registers();
   if (!ok) {
     ESP_LOGE(TAG, "Radio reinitialization failed");
@@ -442,6 +463,7 @@ bool CC1101Driver::reinitialize_() {
 #ifdef USE_ESP32
   gpio_intr_enable(pin);
 #endif
+  this->failed_.store(false);
   return true;
 }
 
@@ -461,7 +483,7 @@ bool CC1101Driver::init_registers() {
       {CC1101_MCSM1, 0x3F}, {CC1101_FOCCFG, FOCCFG}, {CC1101_BSCFG, 0x1F},
       {CC1101_AGCCTRL2, 0xC7}, {CC1101_AGCCTRL1, 0x00}, {CC1101_AGCCTRL0, 0xB2},
       {CC1101_FSCAL3, 0xEA}, {CC1101_FSCAL2, 0x2A}, {CC1101_FSCAL1, 0x00},
-      {CC1101_FSCAL0, 0x1F}, {CC1101_FSTEST, 0x59}, {CC1101_TEST2, 0x81},
+      {CC1101_FSCAL0, 0x1F}, {CC1101_TEST2, 0x81},
       {CC1101_TEST1, 0x35}, {CC1101_TEST0, 0x09}, {CC1101_IOCFG0, 0x06},
       {CC1101_PKTCTRL1, PKTCTRL1}, {CC1101_PKTCTRL0, 0x45}, {CC1101_ADDR, 0x00},
       {CC1101_PKTLEN, MAX_BODY}, {CC1101_SYNC1, SYNC1}, {CC1101_SYNC0, SYNC0},
@@ -603,6 +625,9 @@ Cc1101TxPhaseResult CC1101Driver::tx_return_to_rx_for_fsm() {
     return Cc1101TxPhaseResult::Failed;
   }
 
+  // TXBYTES=0 alone cannot prove synthesizer lock. Check the TX calibration
+  // after EOP, never abort an on-air packet just to sample FSCAL1.
+  if (!this->pll_locked_()) return Cc1101TxPhaseResult::Failed;
   uint8_t rxbytes = this->read_status_reliable_(CC1101_RXBYTES);
   // One RX path for completed frames, in-flight packets and overflows.
   if (rxbytes) {
@@ -633,41 +658,9 @@ void CC1101Driver::tx_set_mode_for_fsm(RadioMode mode) {
 void CC1101Driver::tx_recover_for_fsm() {
   this->stat_tx_recover_.fetch_add(1, std::memory_order_relaxed);
 
-  // Track recovery frequency for escalation
-  uint32_t now = millis();
-  if (now - this->recovery_window_start_ms_ > RECOVERY_WINDOW_MS) {
-    // New window — reset counters
-    this->recovery_window_start_ms_ = now;
-    this->recoveries_in_window_ = 0;
-    this->resets_in_window_ = 0;
-  }
-  ++this->recoveries_in_window_;
-
-  // Level 1: Flush FIFOs and return to RX
-  ESP_LOGW(TAG, "recover: flush (%d/%d in window)", this->recoveries_in_window_, RECOVERIES_BEFORE_RESET);
-  this->flush_and_rx();
-
-  uint8_t marc = this->read_status_reliable_(CC1101_MARCSTATE);
-  if (marc == CC1101_MARCSTATE_RX || marcstate_is_transient(marc)) {
-    this->tx_set_terminal_result_for_fsm(Cc1101TxTerminalResult::Failed);
-    return;
-  }
-
-  // Level 2: Full chip reset (escalate after repeated flushes)
-  if (this->recoveries_in_window_ >= RECOVERIES_BEFORE_RESET) {
-    ++this->resets_in_window_;
-    ESP_LOGE(TAG, "recover: reset (%d/%d in window, MARCSTATE=0x%02x)",
-             this->resets_in_window_, RESETS_BEFORE_FAILED, marc);
-    this->reinitialize_();
-
-    // Level 3: Mark failed if resets keep happening
-    if (this->resets_in_window_ >= RESETS_BEFORE_FAILED) {
-      ESP_LOGE(TAG, "recover: radio unrecoverable after %d resets, marking failed", this->resets_in_window_);
-      this->failed_ = true;
-    }
-  }
-
-  this->tx_set_terminal_result_for_fsm(Cc1101TxTerminalResult::Failed);
+  // A failed SIDLE leaves software in TX with no further TX polls. Escalate
+  // immediately instead of waiting for another command to restore RX.
+  if (!this->flush_and_rx()) this->reinitialize_();
 }
 
 // ─── Radio Control ────────────────────────────────────────────────────────
@@ -750,9 +743,14 @@ bool CC1101Driver::write_cmd(uint8_t cmd) {
 bool CC1101Driver::wait_rx() {
   ESP_LOGVV(TAG, "wait_rx");
   uint8_t marc = 0;
+  unsigned retries = 0;
   for (unsigned attempt = 0; attempt < 200; ++attempt) {
     marc = this->read_status_reliable_(CC1101_MARCSTATE);
-    if (marc == CC1101_MARCSTATE_RX) return !this->pll_unlocked_();
+    if (marc == CC1101_MARCSTATE_RX) {
+      if (this->pll_locked_()) return true;
+      // SWRS061I 22.1: recalibrate via IDLE -> RX. Bound retries on a faulty module.
+      if (++retries > 2 || !this->enter_idle_() || !this->write_cmd(CC1101_SRX)) break;
+    }
     if (marc == 0xff) break;
     delay_microseconds_safe(200);
   }

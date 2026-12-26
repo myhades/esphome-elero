@@ -122,7 +122,7 @@ class CC1101Driver : public RadioDriver,
   bool flush_and_rx(bool flush_tx = true);
   bool gdo_high_() const;
   bool inspect_config_();
-  bool pll_unlocked_();
+  bool pll_locked_();
   bool reinitialize_();
   bool init_registers();
   bool wait_ready_();
@@ -162,6 +162,7 @@ class CC1101Driver : public RadioDriver,
   uint32_t probe_ms_{0};
   uint8_t probe_bytes_{0};
   bool probing_{false};
+  bool suspect_{false};
   bool waiting_for_rx_{false};
   uint32_t rx_wait_start_ms_{0};
   bool watchdog_pending_{false};
@@ -174,14 +175,6 @@ class CC1101Driver : public RadioDriver,
   static constexpr uint8_t TX_START_PROOF_POLLS = 20;
   static constexpr uint32_t TX_DONE_TIMEOUT_MS = 50;
   static constexpr uint32_t RX_READY_TIMEOUT_MS = 25;
-
-  // Tracks recovery frequency to escalate: flush → reset → mark_failed.
-  static constexpr uint32_t RECOVERY_WINDOW_MS = 60000;    ///< Window for counting recoveries
-  static constexpr uint8_t RECOVERIES_BEFORE_RESET = 3;    ///< Flush attempts before full reset
-  static constexpr uint8_t RESETS_BEFORE_FAILED = 3;       ///< Resets before marking component failed
-  uint32_t recovery_window_start_ms_{0};
-  uint8_t recoveries_in_window_{0};
-  uint8_t resets_in_window_{0};
 
   // ── Stats (atomic — incremented on Core 0, read from Core 1) ───────────────
 

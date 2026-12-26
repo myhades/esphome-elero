@@ -95,6 +95,8 @@ int main() {
     f.busy_after_reset = 5;
     assert(f.init() && !f.selected && !f.miso.busy_reads);
     assert((f.commands == std::vector<uint8_t>{CC1101_SRES, CC1101_SRX}));
+    assert(f.reg[CC1101_PKTCTRL1] == 0x84 && f.reg[CC1101_PKTCTRL0] == 0x45);
+    assert(f.reg[CC1101_PKTLEN] <= 61 && f.reg[CC1101_MCSM1] == 0x3f);
     assert(f.reg[CC1101_IOCFG0] == 6 && f.reg[CC1101_MARCSTATE] == CC1101_MARCSTATE_RX);
     assert(f.reg[CC1101_FOCCFG] == 0x1e && f.reg[CC1101_FSCTRL0] == 0);
     assert(f.reg[CC1101_FREQ2] == 0x21 && f.reg[CC1101_FREQ1] == 0x71 && f.reg[CC1101_FREQ0] == 0x7a);
@@ -132,8 +134,6 @@ int main() {
   }
   {
     Fixture f(0, false);
-    f.reg[CC1101_FSCAL1] = 0xff;
-    assert(f.tick() == Health::OK);
     f.reg[CC1101_FSCAL1] = 0x3f;
     assert(f.tick(10000) == Health::STUCK);
     f.reg[CC1101_FSCAL1] = 0x22;
@@ -197,6 +197,8 @@ int main() {
   }
   {
     Fixture f(0, false);
+    assert(f.init());
+    f.commands.clear();
     f.reg[CC1101_MARCSTATE] = CC1101_MARCSTATE_IDLE;
     assert(f.tick() == Health::STUCK);
     f.recover();
@@ -205,7 +207,15 @@ int main() {
   }
   {
     Fixture f(0, false);
-    assert(f.tick(60000) == Health::OK && f.commands.empty());  // bad config is diagnostic only
+    f.set_freq0(0xc0);
+    assert(f.init());
+    f.reg[CC1101_MARCSTATE] = CC1101_MARCSTATE_IDLE;
+    f.reg[CC1101_IOCFG0] = 0x3f;
+    f.reg[CC1101_FREQ0] = 0;
+    assert(f.tick() == Health::STUCK);
+    f.recover();
+    assert(!f.failed() && f.reg[CC1101_IOCFG0] == 6 && f.reg[CC1101_FREQ0] == 0xc0);
+    assert(f.reg[CC1101_MARCSTATE] == CC1101_MARCSTATE_RX);
   }
   for (int failure = 0; failure < 4; ++failure) {
     Fixture f(0xc1, false);
@@ -215,7 +225,50 @@ int main() {
     assert(f.tick() == Health::FIFO_OVERFLOW);
     f.recover();
     assert(f.watchdog_count() == (failure == 0));
-    if (f.fail_idle) assert(f.commands.size() == 1);
+    assert(f.failed() == f.fail_rx);
+    if (!f.failed()) assert(f.reg[CC1101_MARCSTATE] == CC1101_MARCSTATE_RX && f.reg[CC1101_RXBYTES] == 0);
+  }
+  for (unsigned misses : {1u, 2u, 3u}) {
+    Fixture f(0, false);
+    f.failed_calibrations = misses;
+    assert(f.init() == (misses < 3));
+    assert(f.commands.size() <= 6);
+  }
+  for (bool irq : {false, true}) {
+    for (auto calibration : {0x22, 0x3f, 0xff}) {
+      Fixture f(0, false);
+      uint8_t frame[28] = {27};
+      assert(f.load_and_transmit(frame, sizeof frame));
+      f.reg[CC1101_MARCSTATE] = CC1101_MARCSTATE_RX;
+      f.reg[CC1101_FSCAL1] = calibration;
+      f.done = irq;
+      assert(f.poll_tx() == (calibration == 0x22 ? TxPollResult::SUCCESS : TxPollResult::FAILED));
+      assert(!f.failed() && f.mode() == RadioMode::RX && f.reg[CC1101_FSCAL1] == 0x22);
+    }
+  }
+  for (bool lost_bus : {false, true}) {
+    Fixture f(0, false);
+    uint8_t frame[28] = {27};
+    f.fail_idle = true;
+    f.miso.high = lost_bus;
+    assert(!f.load_and_transmit(frame, sizeof frame));
+    assert(f.failed() == lost_bus && f.next_health_ms(now_ms) == 10000);
+    f.fail_idle = f.miso.high = false;
+    if (lost_bus) {
+      assert(!f.load_and_transmit(frame, sizeof frame));
+      now_ms += 10000;
+      f.recover();
+    }
+    assert(!f.failed() && f.mode() == RadioMode::RX && f.reg[CC1101_MARCSTATE] == CC1101_MARCSTATE_RX);
+    assert(f.tick(10000) == Health::OK && f.next_health_ms(now_ms) != 0);
+  }
+  {
+    Fixture f(0, false);
+    f.reg[CC1101_MARCSTATE] = CC1101_MARCSTATE_FS_LOCK;
+    assert(f.tick() == Health::OK && f.commands.empty());
+    assert(f.tick(10000) == Health::STUCK);
+    f.recover();
+    assert(!f.failed() && f.reg[CC1101_MARCSTATE] == CC1101_MARCSTATE_RX);
   }
   for (auto bytes : {0xff, 66, 65}) {
     Fixture f(bytes, true);

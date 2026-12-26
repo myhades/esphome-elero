@@ -73,7 +73,7 @@ class RadioDriver {
   /// Current half-duplex mode. RX when idle, TX during transmission.
   [[nodiscard]] RadioMode mode() const { return mode_.load(std::memory_order_acquire); }
 
-  /// True if the radio has exhausted recovery attempts and is permanently failed.
+  /// Radio offline until the next successful initialization.
   [[nodiscard]] bool failed() const { return failed_; }
 
   // ── TX (called from RF task only) ──────────────────────────────────────────
@@ -150,7 +150,7 @@ class RadioDriver {
  protected:
   InternalGPIOPin *irq_pin_{nullptr};
   std::atomic<RadioMode> mode_{RadioMode::RX};
-  bool failed_{false};                    ///< Set when recovery is exhausted
+  std::atomic<bool> failed_{false};
   std::atomic<bool> *rx_ready_{nullptr};  ///< ISR sets when RX packet available
   std::atomic<bool> *tx_done_{nullptr};   ///< ISR sets when TX transmission complete
 };

@@ -38,7 +38,7 @@ template<int...> struct SPIDevice {
   InternalGPIOPin cs, *cs_{&cs}, *so{};
   uint8_t reg[64]{}, address{}, pa[8]{}, pos{};
   bool fail_sres{}, bad_pa{}, selected{}, writing{};
-  unsigned busy_after_reset{};
+  unsigned busy_after_reset{}, failed_calibrations{};
   bool fail_idle{}, fail_rx{}, fail_flush{}, unstable{};
   std::vector<uint8_t> commands;
   void spi_setup() {}
@@ -57,7 +57,10 @@ template<int...> struct SPIDevice {
     assert(selected);
     if (!writing) address = value & 0x3f;
     else if (address == CC1101_PATABLE) pa[pos++] = value;
-    else reg[address] = value;
+    else {
+      assert(address != CC1101_FSTEST && address != CC1101_AGCTEST && address != CC1101_PTEST);
+      reg[address] = value;
+    }
   }
   uint8_t read_byte() {
     assert(selected);
@@ -82,6 +85,7 @@ template<int...> struct SPIDevice {
     assert(selected);
     commands.push_back(cmd);
     if (cmd == CC1101_SRES && !fail_sres) {
+      reg[CC1101_RXBYTES] = reg[CC1101_TXBYTES] = 0;
       reg[CC1101_IOCFG0] = 0x3f;
       reg[CC1101_MARCSTATE] = CC1101_MARCSTATE_IDLE;
       reg[CC1101_VERSION] = 0x14;
@@ -93,7 +97,11 @@ template<int...> struct SPIDevice {
       if (!fail_flush) reg[CC1101_RXBYTES] = 0;
     }
     if (cmd == CC1101_STX) reg[CC1101_MARCSTATE] = CC1101_MARCSTATE_TX;
-    if (cmd == CC1101_SRX && !fail_rx) reg[CC1101_MARCSTATE] = CC1101_MARCSTATE_RX;
+    if (cmd == CC1101_SRX && !fail_rx) {
+      reg[CC1101_MARCSTATE] = CC1101_MARCSTATE_RX;
+      reg[CC1101_FSCAL1] = failed_calibrations ? 0x3f : 0x22;
+      if (failed_calibrations) --failed_calibrations;
+    }
     return 0;
   }
 };

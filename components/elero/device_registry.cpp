@@ -58,7 +58,7 @@ static EleroCommand cover_encoding(const NvsDeviceConfig &cfg, CoverAction actio
 bool DeviceRegistry::enqueue_or_warn_(Device &dev, uint8_t cmd_byte,
                                       uint8_t packets, uint8_t type,
                                       const char *context) {
-    if (hub_ && hub_->diagnostic_mode() != 0) return false;
+    if (hub_ && !hub_->normal_control_enabled()) return false;
     const bool queued = dev.is_cover() && needs_profile(dev.config) && cmd_byte != packet::command::INTERMEDIATE
         ? dev.sender.enqueue_encoded(cover_encoding(dev.config, semantic_action(cmd_byte)), packets)
         : dev.sender.enqueue(cmd_byte, packets, type);
@@ -451,7 +451,7 @@ Device *DeviceRegistry::find(uint32_t address) {
 // ═════════════════════════════════════════════════════════════════════════════
 
 void DeviceRegistry::command_cover(Device &dev, uint8_t cmd_byte) {
-    if (hub_ && hub_->diagnostic_mode() != 0) return;
+    if (hub_ && !hub_->normal_control_enabled()) return;
     if (!dev.is_cover()) return;
 
     auto &cover = std::get<CoverDevice>(dev.logic);
@@ -491,7 +491,7 @@ void DeviceRegistry::command_cover(Device &dev, uint8_t cmd_byte) {
 }
 
 void DeviceRegistry::set_cover_position(Device &dev, float target) {
-    if (hub_ && hub_->diagnostic_mode() != 0) return;
+    if (hub_ && !hub_->normal_control_enabled()) return;
     if (!dev.is_cover()) return;
 
     auto &cover = std::get<CoverDevice>(dev.logic);
@@ -532,7 +532,7 @@ void DeviceRegistry::set_cover_position(Device &dev, float target) {
 }
 
 void DeviceRegistry::command_cover_tilt(Device &dev) {
-    if (hub_ && hub_->diagnostic_mode() != 0) return;
+    if (hub_ && !hub_->normal_control_enabled()) return;
     if (!dev.is_cover()) return;
 
     auto &cover = std::get<CoverDevice>(dev.logic);
@@ -557,7 +557,7 @@ void DeviceRegistry::command_cover_tilt(Device &dev) {
 }
 
 void DeviceRegistry::command_cover_tilt_step(Device &dev, bool up) {
-    if (hub_ && hub_->diagnostic_mode() != 0) return;
+    if (hub_ && !hub_->normal_control_enabled()) return;
     if (!dev.is_cover() || !dev.config.supports_tilt) return;
     const auto encoding = cover_encoding(dev.config, up ? CoverAction::TILT_UP : CoverAction::TILT_DOWN);
     if (!dev.sender.enqueue_encoded(encoding, packet::button::PACKETS)) return;
@@ -570,7 +570,7 @@ void DeviceRegistry::command_cover_tilt_step(Device &dev, bool up) {
 }
 
 void DeviceRegistry::command_light(Device &dev, uint8_t cmd_byte) {
-    if (hub_ && hub_->diagnostic_mode() != 0) return;
+    if (hub_ && !hub_->normal_control_enabled()) return;
     if (!dev.is_light()) return;
 
     auto &light = std::get<LightDevice>(dev.logic);
@@ -603,7 +603,7 @@ void DeviceRegistry::command_light(Device &dev, uint8_t cmd_byte) {
 }
 
 void DeviceRegistry::set_light_brightness(Device &dev, float brightness) {
-    if (hub_ && hub_->diagnostic_mode() != 0) return;
+    if (hub_ && !hub_->normal_control_enabled()) return;
     if (!dev.is_light()) return;
 
     auto &light = std::get<LightDevice>(dev.logic);
@@ -647,7 +647,7 @@ void DeviceRegistry::set_light_brightness(Device &dev, float brightness) {
 }
 
 void DeviceRegistry::command_group(Device *const *devices, size_t count, uint8_t cmd_byte) {
-    if (hub_ && hub_->diagnostic_mode() != 0) return;
+    if (hub_ && !hub_->normal_control_enabled()) return;
     if (count < 2 || count > packet::GROUP_MAX_DESTS || devices == nullptr) {
         ESP_LOGW(TAG, "command_group: invalid count %zu (need 2..%d)", count, packet::GROUP_MAX_DESTS);
         return;
@@ -1035,7 +1035,7 @@ void DeviceRegistry::loop_cover_(Device &dev, CoverDevice &cover, uint32_t now) 
 
     // 2. Raffstore queries remain manual until their motion behavior is verified.
     bool moving = cover_sm::is_moving(cover.state);
-    const bool normal = !hub_ || hub_->diagnostic_mode() == 0;
+    const bool normal = !hub_ || hub_->normal_control_enabled();
     const bool auto_checks = dev.config.command_profile != 1;
     if (normal && auto_checks && cover.poll.should_poll(now, moving)) {
         if (enqueue_check_(dev, "loop_cover(poll)")) {
