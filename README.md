@@ -15,11 +15,6 @@ external_components:
     refresh: 0s
 ```
 
-[raffstore.yaml](components/examples/raffstore.yaml) is a complete example for
-the ESP32-S3 N16R8. Its local source path is relative to that file. Use the
-GitHub source above for Device Builder. Replace the example pins, addresses,
-channel and credentials with the values for your installation.
-
 - `status_address` identifies the motor that sends status reports.
 - `remote_address` and `channel` identify the transmitter.
 - `command_address` is the default target for addressed commands. Setting
@@ -27,7 +22,7 @@ channel and credentials with the values for your installation.
   uses the channel on air, so an address override cannot isolate a motor
   on a shared channel.
 
-The example sends UP, DOWN and STOP as three-frame button bursts. CHECK
+UP, DOWN and STOP use three-frame bursts. CHECK
 runs only on an explicit request. A successful TX means the radio completed
 transmission. Motor feedback is tracked separately.
 
@@ -44,9 +39,9 @@ All sources live in [components/elero](components/elero).
 
 | Files | Responsibility |
 | --- | --- |
-| `cc1101*` | SPI, reset, calibration, FIFO handling, transmit state machine and recovery |
-| `elero_protocol.h`, `elero_packet.*`, `elero_profile.h` | Wire format, framing, command profiles and receiver matching |
-| `command_sender.h`, `elero.h`, `elero.cpp` | Interrupts, radio task, burst scheduling, cancellation and diagnostics |
+| [driver/](components/elero/driver) | CC1101 SPI, reset, calibration, FIFO status, TX state machine and recovery |
+| [protocol/](components/elero/protocol) | Elero framing, receiver matching, command profiles, queue and retries |
+| `elero.h`, `elero.cpp` | ESPHome hub, interrupts, RF task, burst scheduling and diagnostics |
 | `cover/`, `button/`, `sensor/`, `text_sensor/` | Travel state and native ESPHome entities |
 
 ## Development
@@ -70,8 +65,7 @@ Diagnostic modes are 0 for normal operation, 1 for receive only and 2 for
 explicit debug bursts. Wait for `DIAG ... ready=1` before recording. Changing
 mode cancels queued work and lets an in-flight frame finish. Modes reset
 on reboot. The native logs include `RX_META`, `RX_ROUTE`, `RX_OFFSET` when
-available, and `DIAG_RX`. An optional [Home Assistant template](components/examples/ha-rssi-attributes.yaml)
-combines RF details as sensor attributes.
+available, and `DIAG_RX`.
 
 ## Credits
 

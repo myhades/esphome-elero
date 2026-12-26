@@ -2,7 +2,7 @@
 /// @brief Cover state machine transition implementations.
 
 #include "cover_sm.h"
-#include "../elero_packet.h"
+#include "../protocol/elero_packet.h"
 #include <algorithm>
 
 namespace esphome::elero::cover_sm {

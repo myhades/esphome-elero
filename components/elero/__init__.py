@@ -5,7 +5,7 @@ from pathlib import Path
 
 import esphome.codegen as cg
 import esphome.config_validation as cv
-from esphome import pins
+from esphome import loader, pins
 from esphome.components import spi
 from esphome.const import CONF_CLK_PIN, CONF_ID, CONF_MISO_PIN, CONF_MOSI_PIN, CONF_SPI_ID
 from esphome.core import CORE
@@ -35,6 +35,9 @@ FINAL_VALIDATE_SCHEMA = spi.final_validate_device_schema("elero", require_mosi=T
 
 
 async def to_code(config):
+    # Include the C++ driver/ and protocol/ directories. ESPHome loads the
+    # Python platform packages (cover, button, sensors) independently.
+    loader.get_component("elero").recursive_sources = True
     var = cg.new_Pvariable(config[CONF_ID])
     await cg.register_component(var, config)
     driver = cg.new_Pvariable(config["driver_id"])

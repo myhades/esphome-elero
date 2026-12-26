@@ -13,7 +13,7 @@
 
 #include <cstdint>
 #include <cstddef>
-#include "cc1101.h"
+#include "../driver/cc1101_frame.h"
 #include "elero_protocol.h"
 
 namespace esphome::elero::packet {
@@ -23,13 +23,6 @@ namespace esphome::elero::packet {
 // ═══════════════════════════════════════════════════════════════════════════════
 
 constexpr uint8_t MIN_PACKET_SIZE = 4;        ///< Minimum valid packet length
-
-// ═══════════════════════════════════════════════════════════════════════════════
-// RSSI CALCULATION
-// ═══════════════════════════════════════════════════════════════════════════════
-
-constexpr int8_t RSSI_OFFSET = -74;           ///< CC1101 RSSI offset (dBm)
-constexpr uint8_t RSSI_SIGN_BIT = 127;        ///< Two's complement threshold
 
 // ═══════════════════════════════════════════════════════════════════════════════
 // MESSAGE TYPE CONSTANTS
@@ -194,7 +187,6 @@ struct ParseResult {
   uint8_t dests_len{0};   ///< Total bytes for destinations
 
   // RSSI/LQI (appended by CC1101)
-  uint8_t rssi_raw{0};    ///< Raw RSSI byte
   float rssi{0.0f};       ///< Calculated RSSI in dBm
   uint8_t lqi{0};         ///< Link Quality Indicator
   uint8_t crc_ok{0};      ///< CRC status (1=OK)
@@ -214,19 +206,6 @@ inline uint32_t extract_addr(const uint8_t* p) {
   return (static_cast<uint32_t>(p[0]) << 16) |
          (static_cast<uint32_t>(p[1]) << 8) |
          static_cast<uint32_t>(p[2]);
-}
-
-/// Calculate RSSI in dBm from raw CC1101 value.
-/// @param raw Raw RSSI byte from CC1101 (two's complement encoded)
-/// @return RSSI in dBm
-inline float calc_rssi(uint8_t raw) {
-  if (raw > RSSI_SIGN_BIT) {
-    // Negative value (two's complement)
-    return static_cast<float>(static_cast<int8_t>(raw)) / 2.0f + RSSI_OFFSET;
-  } else {
-    // Positive value
-    return static_cast<float>(raw) / 2.0f + RSSI_OFFSET;
-  }
 }
 
 /// Per matched remote/channel/destination. Copies can take different relay paths.

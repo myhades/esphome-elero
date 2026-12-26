@@ -1,5 +1,6 @@
 #pragma once
 
+#include "cc1101_frame.h"
 #include <cstdint>
 
 namespace esphome {
@@ -7,12 +8,6 @@ namespace elero {
 
 // defines and comments taken from the panstamp library at
 // https://github.com/raimue/arduino/blob/master/libraries/panstamp/cc1101.h
-
-// ─── FIFO Length ─────────────────────────────────────────────────────────────
-constexpr uint8_t CC1101_FIFO_LENGTH = 64;
-constexpr uint8_t CC1101_MAX_BODY = 60;
-constexpr uint8_t CC1101_APPEND_SIZE = 2;
-static_assert(1 + CC1101_MAX_BODY + CC1101_APPEND_SIZE <= CC1101_FIFO_LENGTH);
 
 namespace cc1101_status {
 // ── RXBYTES / TXBYTES register value masks ──
@@ -31,8 +26,6 @@ constexpr uint8_t SPI_STATE_TXFIFO_UNDERFLOW = 0x70; ///< STATE=111: TXFIFO unde
 
 // ── Other register value masks ──
 constexpr uint8_t MARCSTATE_MASK = 0x1F;      ///< MARCSTATE value mask (bits 4:0)
-constexpr uint8_t LQI_MASK = 0x7F;            ///< LQI value mask (bits 6:0)
-constexpr uint8_t CRC_OK_BIT = 0x80;          ///< CRC OK flag (bit 7, in LQI byte)
 
 // ── VERSION register expected values ──
 constexpr uint8_t VERSION_NOT_CONNECTED_LOW = 0x00;   ///< VERSION reads 0x00 when chip absent

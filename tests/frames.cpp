@@ -1,5 +1,5 @@
-#include "command_sender.h"
-#include "elero_profile.h"
+#include "protocol/command_sender.h"
+#include "protocol/elero_profile.h"
 #include "cover/cover_sm.h"
 #include <cassert>
 #include <cstring>
@@ -195,6 +195,10 @@ void test_interruptions() {
 }  // namespace
 
 void test_frames() {
+  static_assert(CC1101RxStatus::decode(0x00, 0x80).rssi == -74.0f);
+  static_assert(CC1101RxStatus::decode(0x7f, 0x80).rssi == -10.5f);
+  static_assert(CC1101RxStatus::decode(0x80, 0x80).rssi == -138.0f);
+  static_assert(CC1101RxStatus::decode(0xff, 0x80).rssi == -74.5f);
   test_group_stop();
   test_travel();
   test_interruptions();
@@ -214,6 +218,7 @@ void test_frames() {
   assert(!recent.repeated(t + 501, stop.type, stop.counter + 1, stop.command));
   assert(!recent.repeated(t + 502, stop.type, stop.counter + 1, 0x21));
   auto status = parse_packet(STATUS, sizeof STATUS);
+  assert(status.crc_ok && status.rssi == -66.0f && status.lqi == 127);
   assert(status.valid && status.state == state::BOTTOM && status.channel == 2 && status.counter == 115);
   auto group = parse_packet(GROUP, sizeof GROUP);
   assert(group.valid && group.dests_len == 4 && group.prefix[1] == 3 && group.dst_addr == 17);

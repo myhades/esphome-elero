@@ -18,9 +18,9 @@ def test_cc1101(tmp_path):
         stub.parent.mkdir(parents=True, exist_ok=True)
         stub.write_text('#include "fake_radio.h"\n')
     sources = [
-        src / "cc1101_driver.cpp",
-        src / "cc1101_tx_fsm.cpp",
-        src / "elero_packet.cpp",
+        src / "driver/cc1101_driver.cpp",
+        src / "driver/cc1101_tx_fsm.cpp",
+        src / "protocol/elero_packet.cpp",
         src / "cover/cover_sm.cpp",
         root / "tests/cc1101.cpp",
         root / "tests/frames.cpp",

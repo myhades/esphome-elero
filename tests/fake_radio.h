@@ -1,5 +1,5 @@
 #pragma once
-#include "cc1101.h"
+#include "driver/cc1101.h"
 #include <cassert>
 #include <cstddef>
 #include <vector>

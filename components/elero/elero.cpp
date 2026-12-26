@@ -1,5 +1,5 @@
 #include "elero.h"
-#include "elero_packet.h"
+#include "protocol/elero_packet.h"
 #ifdef USE_ELERO_COVER
 #include "cover/yaml_cover.h"
 #endif

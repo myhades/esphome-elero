@@ -1,4 +1,4 @@
-#include "cc1101_driver.h"
+#include "driver/cc1101_driver.h"
 #include <cassert>
 
 using namespace esphome;

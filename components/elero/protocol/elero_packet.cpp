@@ -65,12 +65,10 @@ ParseResult parse_packet(const uint8_t *raw, size_t raw_len) {
     r.dst_addr = width == ADDR_SIZE ? extract_addr(first) : *first;
   }
 
-  // Extract RSSI and LQI (appended by CC1101 after packet data)
-  r.rssi_raw = raw[r.length + 1];  // +1 because length byte is at [0]
-  r.rssi = calc_rssi(r.rssi_raw);
-  r.lqi = raw[r.length + CC1101_APPEND_SIZE] & cc1101_status::LQI_MASK;
-  r.crc_ok = (raw[r.length + CC1101_APPEND_SIZE] & cc1101_status::CRC_OK_BIT) ? 1 : 0;
-
+  const auto status = CC1101RxStatus::decode(raw[raw_len - 2], raw[raw_len - 1]);
+  r.rssi = status.rssi;
+  r.lqi = status.lqi;
+  r.crc_ok = status.crc_ok;
   if (!r.crc_ok) {
     r.reject_reason = ParseResult::BAD_CRC;
     return r;

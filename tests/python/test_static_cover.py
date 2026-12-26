@@ -46,5 +46,10 @@ def test_complete_native_codegen(tmp_path):
     assert ".tilt_up =" not in source
     assert "debug_send(command, frame_type, type2, hop" in source
     generated = tmp_path / "build/src/esphome/components/elero"
-    for filename in ("cc1101_driver.cpp", "elero_packet.cpp", "cover/yaml_cover.cpp", "button/elero_button.h"):
-        assert (generated / filename).is_file()
+    component = root / "components/elero"
+    for folder in ("driver", "protocol", "cover", "button"):
+        headers_and_sources = [f for f in (component / folder).iterdir() if f.suffix in {".h", ".cpp"}]
+        assert headers_and_sources
+        for file in headers_and_sources:
+            assert (generated / folder / file.name).is_file()
+            assert not (generated / file.name).exists()
