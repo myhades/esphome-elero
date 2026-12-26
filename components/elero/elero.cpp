@@ -14,6 +14,7 @@
 #ifdef USE_ESP32
 #include <esp_timer.h>
 #include <esp_task_wdt.h>
+#include <driver/gpio.h>
 #endif
 
 #ifdef USE_SENSOR
@@ -76,7 +77,7 @@ void Elero::loop() {
 }
 
 // ─── decode_fifo_packets_: parse multiple packets from raw FIFO buffer ───────
-void Elero::decode_fifo_packets_(size_t fifo_count) {
+void Elero::decode_fifo_packets_(size_t fifo_count, int32_t offset_hz) {
   this->stat_fifo_reads_.fetch_add(1, std::memory_order_relaxed);
   this->stat_fifo_bytes_.fetch_add(fifo_count, std::memory_order_relaxed);
 #ifdef USE_ESP32
@@ -119,10 +120,8 @@ void Elero::decode_fifo_packets_(size_t fifo_count) {
     auto pkt = this->decode_packet(this->msg_rx_ + offset, total);
     if (pkt) {
 #ifdef USE_ESP32
-      // FREQEST is live, not part of the FIFO. Never assign one estimate to
-      // multiple packets, and avoid extra SPI traffic during normal operation.
-      if (this->diagnostic_mode() != 0 && total == fifo_count)
-        this->driver_->read_rx_offset(pkt->offset_hz);
+      // A single sync sample cannot be assigned to a multi-frame drain.
+      if (total == fifo_count) pkt->offset_hz = offset_hz;
       if (xQueueSend(this->rx_queue_handle_, &(*pkt), 0) != pdPASS) {
         ESP_LOGW(TAG, "RX queue full, dropping packet cnt=%d", pkt->cnt);
         this->stat_rx_drops_.fetch_add(1, std::memory_order_relaxed);
@@ -150,7 +149,11 @@ void Elero::decode_fifo_packets_(size_t fifo_count) {
 void IRAM_ATTR Elero::interrupt(Elero *arg) {
   // GDO0/DIO1 fires for both RX (packet received) and TX (transmission complete).
   // Route to the correct flag based on current half-duplex mode.
-  if (arg->driver_ && arg->driver_->mode() == RadioMode::TX) {
+  const bool tx = arg->driver_ && arg->driver_->mode() == RadioMode::TX;
+  if (arg->capture_sync_.load(std::memory_order_relaxed) && arg->irq_isr_pin_.digital_read()) {
+    if (tx) return;  // TX sync is not TX completion.
+    arg->rx_sync_.store(true, std::memory_order_release);
+  } else if (tx) {
     arg->tx_done_.store(true, std::memory_order_release);
   } else {
     arg->stat_rx_irqs_.fetch_add(1, std::memory_order_relaxed);
@@ -200,6 +203,7 @@ void Elero::setup() {
 
   // Setup IRQ pin and attach interrupt
   this->irq_pin_->setup();
+  this->irq_isr_pin_ = this->irq_pin_->to_isr();
   auto edge = this->driver_->irq_rising_edge() ? gpio::INTERRUPT_RISING_EDGE
                                                 : gpio::INTERRUPT_FALLING_EDGE;
   this->irq_pin_->attach_interrupt(Elero::interrupt, this, edge);
@@ -274,6 +278,7 @@ void Elero::rf_task_func_(void *arg) {
   constexpr uint32_t FEED_MS = CONFIG_ESP_TASK_WDT_TIMEOUT_S * 500U;
   uint32_t previous_loop_ms = millis();
   bool tx_in_progress = false;
+  int32_t offset_hz = INT32_MIN;
   RfTaskRequest req{};
   packet::button::Burst burst{};
   auto finish_frame = [&](bool success) {
@@ -304,6 +309,13 @@ void Elero::rf_task_func_(void *arg) {
     if (gap > self->max_rf_gap_ms_.load(std::memory_order_relaxed))
       self->max_rf_gap_ms_.store(gap, std::memory_order_relaxed);
 
+    // GDO0 rises after sync and falls at EOP. The live demodulator estimate
+    // must be sampled before EOP. SPI stays on this task, never in the ISR.
+    if (self->rx_sync_.exchange(false, std::memory_order_acquire)) {
+      offset_hz = INT32_MIN;
+      if (!tx_in_progress) self->driver_->read_rx_offset(offset_hz);
+    }
+
     if (!tx_in_progress && !burst.remaining && xQueueReceive(self->tx_queue_handle_, &req, 0) == pdPASS) {
       const uint32_t queued_us = static_cast<uint32_t>(esp_timer_get_time()) - req.queued_us;
       if (queued_us > self->max_queue_us_.load(std::memory_order_relaxed))
@@ -333,6 +345,7 @@ void Elero::rf_task_func_(void *arg) {
         } else {
           self->build_tx_packet_(req.cmd);
           self->stat_tx_attempts_.fetch_add(1, std::memory_order_relaxed);
+          offset_hz = INT32_MIN;
           burst.started_ms = millis();
           tx_in_progress = self->driver_->load_and_transmit(self->msg_tx_, self->msg_tx_[0] + 1);
           if (!tx_in_progress) finish_frame(false);
@@ -355,14 +368,33 @@ void Elero::rf_task_func_(void *arg) {
       size_t count = self->driver_->read_fifo(self->msg_rx_, sizeof(self->msg_rx_));
       if (count > 0) {
         // Parse packets from buffer (same multi-packet logic as before)
-        self->decode_fifo_packets_(count);
+        self->decode_fifo_packets_(count, offset_hz);
       }
+      offset_hz = INT32_MIN;
     }
 
     // An in-flight frame may finish after a mode request. A window starts only
     // after it finishes and older queued work has been cancelled.
-    if (!burst.remaining && uxQueueMessagesWaiting(self->tx_queue_handle_) == 0)
-      self->diagnostic_applied_epoch_.store(self->diagnostic_epoch_.load());
+    const uint32_t epoch = self->diagnostic_epoch_.load();
+    if (self->diagnostic_applied_epoch_.load() != epoch && !burst.remaining &&
+        uxQueueMessagesWaiting(self->tx_queue_handle_) == 0) {
+      // Only CC1101 diagnostic windows need sync interrupts. Normal control
+      // retains the original falling-edge-only IRQ and no extra SPI reads.
+      const bool capture = (epoch & 3U) != 0 && !self->driver_->irq_rising_edge();
+      if (capture != self->capture_sync_.load()) {
+        const auto pin = static_cast<gpio_num_t>(self->irq_pin_->get_pin());
+        const auto end = self->irq_pin_->is_inverted() ? GPIO_INTR_POSEDGE : GPIO_INTR_NEGEDGE;
+        if (capture) self->capture_sync_.store(true);
+        if (gpio_set_intr_type(pin, capture ? GPIO_INTR_ANYEDGE : end) != ESP_OK) {
+          if (capture) self->capture_sync_.store(false);
+          ESP_LOGW(TAG_RF, "Could not switch RX sync interrupt");
+        } else if (!capture) {
+          self->capture_sync_.store(false);
+        }
+        offset_hz = INT32_MIN;
+      }
+      self->diagnostic_applied_epoch_.store(epoch);
+    }
 
     // 4. Radio health check (only when idle, including short fault probes)
     if (!tx_in_progress) {

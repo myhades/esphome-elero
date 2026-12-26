@@ -230,12 +230,12 @@ size_t CC1101Driver::read_fifo(uint8_t *buf, size_t max_len) {
 }
 
 void CC1101Driver::read_rx_offset(int32_t &hz) {
-  // SWRS061I p.92 and SWRZ020E: signed FXTAL/2^14 steps. A new
-  // reception or disagreeing samples make attribution ambiguous.
+  // SWRS061I p.92 and SWRZ020E: signed FXTAL/2^14 steps. Discard
+  // changing samples and any reading that overlapped the end of the frame.
   uint8_t a, b;
-  if (this->has_data() || this->gdo_high_() ||
+  if (this->has_data() || !this->gdo_high_() ||
       !this->read_buf(CC1101_FREQEST, &a, 1) || !this->read_buf(CC1101_FREQEST, &b, 1) ||
-      a != b || this->has_data() || this->gdo_high_()) return;
+      a != b || this->has_data() || !this->gdo_high_()) return;
   hz = static_cast<int8_t>(a) * int64_t(XTAL_HZ) / 16384;
 }
 

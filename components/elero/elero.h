@@ -39,7 +39,7 @@ namespace elero {
 struct RfPacketInfo {
   bool is_tx{false};
   bool tx_success{false};  ///< Radio completion only, never motor acknowledgement
-  int32_t offset_hz{INT32_MIN};  ///< Optional diagnostic sample at FIFO drain
+  int32_t offset_hz{INT32_MIN};  ///< Optional estimate at RX sync
   uint32_t timestamp_ms;
   int64_t decoded_at_us{0};  ///< esp_timer_get_time() when decode completed (us, for latency tracking)
   uint32_t src;           ///< Source address (remote for commands, blind for status)
@@ -199,7 +199,7 @@ class Elero : public Component {
   // ─── Protocol-level methods (stay on Elero — not hardware) ─────────────────
   [[nodiscard]] optional<RfPacketInfo> decode_packet(const uint8_t *buf, size_t buf_len);
   void build_tx_packet_(const EleroCommand &cmd);  // Build packet in msg_tx_
-  void decode_fifo_packets_(size_t fifo_count);  // Parse multiple packets from FIFO buffer
+  void decode_fifo_packets_(size_t fifo_count, int32_t offset_hz);  // Parse multiple packets from FIFO buffer
 
   // ─── RF task entry point ───────────────────────────────────────────────────
 #ifdef USE_ESP32
@@ -207,6 +207,8 @@ class Elero : public Component {
 #endif
 
   // ─── ISR-shared state ──────────────────────────────────────────────────────
+  ISRInternalGPIOPin irq_isr_pin_;
+  std::atomic<bool> capture_sync_{false}, rx_sync_{false};
   std::atomic<bool> rx_ready_{false};   ///< ISR→RF task: RX packet available
   std::atomic<bool> tx_done_{false};    ///< ISR→RF task: TX transmission complete
 

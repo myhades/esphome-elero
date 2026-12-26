@@ -109,7 +109,7 @@ class RadioDriver {
   /// @return Number of bytes read (0 on overflow or empty FIFO)
   virtual size_t read_fifo(uint8_t *buf, size_t max_len) = 0;
 
-  /// Optional post-reception estimate. Leave the caller's value intact if uncertain.
+  /// Optional estimate while receiving a frame. Leave the caller's value intact if uncertain.
   virtual void read_rx_offset(int32_t &hz) {}
 
   // ── Health ─────────────────────────────────────────────────────────────────

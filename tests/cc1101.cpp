@@ -33,7 +33,7 @@ void test_frames();
 int main() {
   test_frames();
   {
-    Fixture f(0, false);
+    Fixture f(0, true);
     int32_t hz = INT32_MIN;
     f.reg[CC1101_FREQEST] = 0xff; // -1 step is a valid sample, distinct from a bus error.
     f.read_rx_offset(hz);
@@ -46,10 +46,14 @@ int main() {
     f.read_rx_offset(hz);
     assert(hz == INT32_MIN);
     f.unstable = false;
-    f.pin.high = true;
+    f.pin.high = false;
     f.read_rx_offset(hz);
     assert(hz == INT32_MIN && f.read_bursts == 6);
-    f.pin.high = false;
+    f.pin.high = true;
+    f.ready = true;
+    f.read_rx_offset(hz);
+    assert(hz == INT32_MIN && f.read_bursts == 6);
+    f.ready = false;
     f.miso.high = true;
     f.read_rx_offset(hz);
     assert(hz == INT32_MIN && !f.selected);
