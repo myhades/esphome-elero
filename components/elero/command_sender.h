@@ -11,9 +11,7 @@ namespace elero {
 
 /// Non-blocking command queue and transmission logic for Elero cover and light components.
 ///
-/// All commands are sent as 0x44 button packets (3x with 10ms gaps), matching
-/// how physical Elero remotes transmit. The hub's build_tx_packet_() uses
-/// the command template's type field to select the packet builder.
+/// One counter per logical command, shared across every repeat in its burst.
 ///
 /// State machine:
 ///   IDLE ──enqueue()──▶ WAIT_DELAY ──request_tx()──▶ TX_PENDING
@@ -40,6 +38,7 @@ class CommandSender : public TxClient {
         if (this->command_queue_.empty()) {
           return;
         }
+        this->next_attempt_ms_ = now;
         this->state_ = State::WAIT_DELAY;
         [[fallthrough]];
 
@@ -61,16 +60,16 @@ class CommandSender : public TxClient {
             this->command_ = entry.encoding;
             this->command_.counter = counter;
           } else {
-          this->command_.diagnostic = false;
-          this->command_.payload[4] = entry.cmd;
-          this->command_.type = entry.type;
-          if (entry.type == packet::msg_type::BUTTON) {
-            this->command_.type2 = packet::button::TYPE2;
-            this->command_.hop = packet::button::HOP;
-          } else {
-            this->command_.type2 = packet::defaults::TYPE2;
-            this->command_.hop = packet::defaults::HOP;
-          }
+            this->command_.diagnostic = false;
+            this->command_.payload[4] = entry.cmd;
+            this->command_.type = entry.type;
+            if (entry.type == packet::msg_type::BUTTON) {
+              this->command_.type2 = packet::button::TYPE2;
+              this->command_.hop = packet::button::HOP;
+            } else {
+              this->command_.type2 = packet::defaults::TYPE2;
+              this->command_.hop = packet::defaults::HOP;
+            }
           }
         }
 
@@ -87,6 +86,11 @@ class CommandSender : public TxClient {
 
       case State::TX_PENDING:
         if ((now - this->tx_start_time_) > TX_PENDING_TIMEOUT_MS) {
+          if (this->cancelled_) {
+            this->cancelled_ = false;
+            this->state_ = State::IDLE;
+            return;
+          }
           ESP_LOGW(tag, "TX_PENDING timeout for 0x%06x after %ums, treating as failure",
                    this->command_.dst_addr, TX_PENDING_TIMEOUT_MS);
           ++this->send_retries_;
@@ -181,9 +185,6 @@ class CommandSender : public TxClient {
     }
     this->command_queue_.push({cmd_byte, packets, type});
 
-    if (this->state_ == State::IDLE) {
-      this->state_ = State::WAIT_DELAY;
-    }
     return true;
   }
 
@@ -197,11 +198,14 @@ class CommandSender : public TxClient {
     entry.explicit_encoding = true;
     entry.encoding = encoding;
     this->command_queue_.push(entry);
-    if (this->state_ == State::IDLE) this->state_ = State::WAIT_DELAY;
     return true;
   }
 
   void clear_queue() {
+    // STOP can interrupt a burst between frames or during retry backoff.
+    // Once handed to the radio, that counter is spent even if the IRQ was lost.
+    if (!this->cancelled_ && (this->state_ == State::TX_PENDING || this->send_packets_ || this->send_retries_))
+      this->increase_counter_();
     this->command_queue_ = std::queue<QueueEntry>{};
     this->send_packets_ = 0;
     this->send_retries_ = 0;
@@ -212,7 +216,6 @@ class CommandSender : public TxClient {
       // Already-posted RF work cannot be retracted from the Core 0 TX queue.
       // clear_queue() is therefore best-effort cancellation: the logical queue is
       // cleared immediately and the eventual completion callback is ignored.
-      this->increase_counter_();
       this->cancelled_ = true;
     } else {
       this->state_ = State::IDLE;
@@ -254,11 +257,7 @@ class CommandSender : public TxClient {
   }
 
   void increase_counter_() {
-    if (this->command_.counter >= packet::limits::COUNTER_MAX) {
-      this->command_.counter = 1;
-    } else {
-      ++this->command_.counter;
-    }
+    this->command_.counter = packet::next_counter(this->command_.counter);
   }
 
   struct QueueEntry {
@@ -272,7 +271,7 @@ class CommandSender : public TxClient {
 
   State state_{State::IDLE};
   uint32_t last_tx_time_{0};
-  uint32_t next_attempt_ms_{packet::button::INTER_PACKET_MS};
+  uint32_t next_attempt_ms_{0};
   uint32_t tx_start_time_{0};
   uint8_t send_packets_{0};
   uint8_t send_retries_{0};

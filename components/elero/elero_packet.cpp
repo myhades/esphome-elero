@@ -24,8 +24,8 @@ ParseResult parse_packet(const uint8_t* raw, size_t raw_len) {
   }
 
   // Check we have enough data for header (need at least FIRST_DEST bytes for basic header)
-  if (raw_len < pkt_offset::FIRST_DEST) {
-    r.reject_reason = "truncated_header";
+  if (raw_len != r.length + PACKET_TOTAL_OVERHEAD || r.length + 1U < pkt_offset::FIRST_DEST) {
+    r.reject_reason = "invalid_length";
     return r;
   }
 
@@ -45,50 +45,24 @@ ParseResult parse_packet(const uint8_t* raw, size_t raw_len) {
   // Destination count
   r.num_dests = raw[pkt_offset::NUM_DESTS];
 
-  // Validate destination count
-  if (r.num_dests > MAX_DESTINATIONS) {
-    r.reject_reason = "too_many_dests";
+  const uint8_t width = destination_width(r.type);
+  if (!width) {
+    r.reject_reason = "unsupported_type";
     return r;
   }
 
-  // Calculate destination length based on message type
-  if (r.type > msg_type::ADDR_3BYTE_THRESHOLD) {
-    // 3-byte addresses (command/status packets)
-    r.dests_len = r.num_dests * ADDR_SIZE;
-    if (raw_len >= pkt_offset::FIRST_DEST + ADDR_SIZE) {
-      r.dst_addr = extract_addr(&raw[pkt_offset::FIRST_DEST]);
-    }
-  } else {
-    // 1-byte addresses (button packets)
-    r.dests_len = r.num_dests;
-    if (raw_len >= pkt_offset::FIRST_DEST + 1) {
-      r.dst_addr = raw[pkt_offset::FIRST_DEST];
-    }
-  }
-
-  // Sanity check: payload access bounds
-  // msg_decode accesses 8 bytes starting at FIRST_DEST + 2 + dests_len
-  // Highest index is FIRST_DEST + 2 + dests_len + 7 = 26 + dests_len
-  constexpr size_t PAYLOAD_OFFSET_FROM_DESTS = 2;  // payload_1 and payload_2
-  constexpr size_t ENCRYPTED_SECTION_SIZE = 8;     // 8 bytes processed by msg_decode
-  size_t payload_end_idx = pkt_offset::FIRST_DEST + PAYLOAD_OFFSET_FROM_DESTS + r.dests_len + ENCRYPTED_SECTION_SIZE - 1;
-  if (payload_end_idx > r.length || payload_end_idx >= FIFO_LENGTH) {
+  // Keep the arithmetic wide until the entire block fits in the declared
+  // body. Optional trailing data belongs to the raw frame, never to the block.
+  const size_t prefix = pkt_offset::FIRST_DEST + size_t(r.num_dests) * width;
+  const size_t block = prefix + sizeof(r.prefix);
+  if (block + sizeof(r.payload) > r.length + 1U) {
     r.reject_reason = "dests_len_too_long";
     return r;
   }
-
-  // Check we have enough raw data for payload
-  size_t payload_start = pkt_offset::FIRST_DEST + PAYLOAD_OFFSET_FROM_DESTS + r.dests_len;
-  size_t payload_end = payload_start + 10;  // 10-byte payload buffer
-  if (payload_end > raw_len) {
-    r.reject_reason = "truncated_payload";
-    return r;
-  }
-
-  // Check RSSI/LQI bounds (at length+1 and length+2)
-  if (r.length + CC1101_APPEND_SIZE >= raw_len) {
-    r.reject_reason = "rssi_oob";
-    return r;
+  r.dests_len = r.num_dests * width;
+  if (r.num_dests) {
+    const auto *first = raw + pkt_offset::FIRST_DEST;
+    r.dst_addr = width == ADDR_SIZE ? extract_addr(first) : *first;
   }
 
   // Extract RSSI and LQI (appended by CC1101 after packet data)
@@ -97,15 +71,15 @@ ParseResult parse_packet(const uint8_t* raw, size_t raw_len) {
   r.lqi = raw[r.length + CC1101_APPEND_SIZE] & cc1101_status::LQI_MASK;
   r.crc_ok = (raw[r.length + CC1101_APPEND_SIZE] & cc1101_status::CRC_OK_BIT) ? 1 : 0;
 
-  // Copy payload and decrypt
-  // Note: We need a mutable copy for msg_decode
-  uint8_t payload_buf[10];
-  memcpy(payload_buf, &raw[payload_start], 10);
-  protocol::msg_decode(payload_buf);
-  memcpy(r.payload, payload_buf, 10);
+  if (!r.crc_ok) {
+    r.reject_reason = ParseResult::BAD_CRC;
+    return r;
+  }
 
-  // Extract command/state based on packet type
-  if (is_command_packet(r.type)) {
+  memcpy(r.prefix, raw + prefix, sizeof(r.prefix));
+  memcpy(r.payload, raw + block, sizeof(r.payload));
+  protocol::msg_decode(r.payload);
+  if (is_command_packet(r.type) || is_button_packet(r.type)) {
     r.command = r.payload[payload_offset::COMMAND];
   } else if (is_status_packet(r.type)) {
     r.state = r.payload[payload_offset::STATE];
@@ -205,7 +179,7 @@ size_t build_button_packet(const ButtonTxParams& params, uint8_t* out_buf) {
 
 size_t build_group_button_packet(const GroupButtonTxParams& params, uint8_t* out_buf) {
   // Validate: num_dests must be >= 2 (otherwise use single-dest build_button_packet)
-  if (params.num_dests < 2 || params.dest_channels == nullptr) {
+  if (params.num_dests < 2 || params.num_dests > GROUP_MAX_DESTS || params.dest_channels == nullptr) {
     return 0;
   }
 

@@ -871,6 +871,7 @@ void DeviceRegistry::on_rf_packet(const RfPacketInfo &pkt, uint32_t now) {
         for (auto &dev : slots_) {
             if (!dev.active || !dev.is_cover() || dev.config.command_destination() != pkt.dst ||
                 dev.config.src_address != pkt.src || dev.config.channel != pkt.channel) continue;
+            if (dev.rf.remote_command.repeated(now, pkt.type, pkt.cnt, pkt.command)) continue;
             auto &observed_cover = std::get<CoverDevice>(dev.logic);
             if (dev.config.command_profile == 1 &&
                 pkt.command != cover_encoding(dev.config, CoverAction::UP).payload[4] &&

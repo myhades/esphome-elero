@@ -53,7 +53,7 @@ struct RfPacketInfo {
   uint8_t lqi;            ///< Link Quality Indicator (0-127)
   bool crc_ok;            ///< CRC status from CC1101 appended byte
   uint8_t hop;
-  uint8_t payload[10];
+  uint8_t payload[8];
   uint8_t raw_len;
   uint8_t raw[CC1101_FIFO_LENGTH];
 };
@@ -65,7 +65,9 @@ inline RfPacketInfo tx_diagnostic(const EleroCommand &cmd, const uint8_t *raw,
   pkt.is_tx = true;
   pkt.tx_success = success;
   pkt.timestamp_ms = now;
-  pkt.src = cmd.src_addr; pkt.dst = cmd.type == packet::msg_type::BUTTON ? 0 : cmd.dst_addr;
+  pkt.src = cmd.src_addr;
+  pkt.dst = cmd.type == packet::msg_type::BUTTON && length > packet::pkt_offset::FIRST_DEST
+                ? raw[packet::pkt_offset::FIRST_DEST] : cmd.dst_addr;
   pkt.channel = cmd.channel; pkt.type = cmd.type; pkt.type2 = cmd.type2;
   pkt.hop = cmd.hop; pkt.cnt = cmd.counter; pkt.command = cmd.payload[4];
   pkt.raw_len = length > sizeof(pkt.raw) ? sizeof(pkt.raw) : length;

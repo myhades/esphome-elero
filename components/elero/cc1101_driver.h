@@ -60,6 +60,7 @@ class CC1101Driver : public RadioDriver,
   void abort_tx() override;
 
   bool has_data() override;
+  bool defer_tx(uint32_t now) override;
   size_t read_fifo(uint8_t *buf, size_t max_len) override;
 
   RadioHealth check_health() override;
@@ -120,6 +121,7 @@ class CC1101Driver : public RadioDriver,
   bool flush_and_rx(bool flush_tx = true);
   bool gdo_high_() const;
   bool inspect_config_();
+  bool pll_unlocked_();
   bool reinitialize_();
   bool init_registers();
   bool wait_ready_();
@@ -156,10 +158,11 @@ class CC1101Driver : public RadioDriver,
 
   uint8_t boot_marc_{}, boot_rx_{}, boot_tx_{}, boot_pkt_{};
   uint32_t last_radio_check_ms_{0};
-  uint32_t last_config_check_ms_{0};
   uint32_t probe_ms_{0};
   uint8_t probe_bytes_{0};
   bool probing_{false};
+  bool waiting_for_rx_{false};
+  uint32_t rx_wait_start_ms_{0};
   bool watchdog_pending_{false};
   bool rx_recovery_pending_{false};
   std::atomic<uint32_t> hidden_overflows_{0}, orphan_drains_{0}, rx_failures_{0};

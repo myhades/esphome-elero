@@ -302,8 +302,9 @@ void Elero::rf_task_func_(void *arg) {
       }
     };
 
-    // 1. Process TX requests from main loop (only when radio is idle)
-    if (!tx_in_progress) {
+    // Give completed frames and the current on-air frame a chance to drain before SIDLE.
+    if (!tx_in_progress && uxQueueMessagesWaiting(self->tx_queue_handle_) != 0 &&
+        !self->driver_->defer_tx(now)) {
       RfTaskRequest req{};
       if (xQueueReceive(self->tx_queue_handle_, &req, 0) == pdPASS) {
         const uint32_t queued_us = static_cast<uint32_t>(esp_timer_get_time()) - req.queued_us;
@@ -517,10 +518,9 @@ void Elero::build_tx_packet_(const EleroCommand &cmd) {
 bool Elero::request_tx(TxClient *client, const EleroCommand &cmd) {
 #ifdef USE_ESP32
   if (!this->diagnostic_tx_allowed(cmd.diagnostic)) return false;
-  ESP_LOGD(TAG_RF, "TX_REQUEST dst=0x%06lx src=0x%06lx ch=%u cmd=0x%02x type=0x%02x type2=0x%02x hop=0x%02x p1=0x%02x p2=0x%02x cnt=%u",
-           static_cast<unsigned long>(cmd.dst_addr), static_cast<unsigned long>(cmd.src_addr),
-           cmd.channel, cmd.payload[4], cmd.type, cmd.type2, cmd.hop,
-           cmd.payload[0], cmd.payload[1], cmd.counter);
+  if (cmd.num_dests > packet::GROUP_MAX_DESTS) return false;
+  ESP_LOGD(TAG_RF, "TX_REQUEST src=0x%06lx ch=%u cmd=0x%02x type=0x%02x cnt=%u",
+           static_cast<unsigned long>(cmd.src_addr), cmd.channel, cmd.payload[4], cmd.type, cmd.counter);
 
   // Post to RF task queue (non-blocking, no SPI)
   RfTaskRequest req{};
@@ -542,20 +542,13 @@ optional<RfPacketInfo> Elero::decode_packet(const uint8_t *buf, size_t buf_len) 
   ParseResult r = parse_packet(buf, buf_len);
   if (!r.valid) {
     this->stat_rx_rejected_.fetch_add(1, std::memory_order_relaxed);
+    if (r.reject_reason == ParseResult::BAD_CRC)
+      this->stat_rx_bad_crc_.fetch_add(1, std::memory_order_relaxed);
     if (r.reject_reason) {
       ESP_LOGV(TAG, "Packet rejected: %s", r.reject_reason);
     }
     return {};
   }
-  if (!r.crc_ok) this->stat_rx_bad_crc_.fetch_add(1, std::memory_order_relaxed);
-
-  // Extract fields relevant to this packet type
-  bool is_cmd = is_command_packet(r.type);
-  bool is_status_pkt = is_status_packet(r.type);
-  bool is_btn = is_button_packet(r.type);
-  uint8_t command = (is_cmd || is_btn) ? r.payload[payload_offset::COMMAND] : 0;
-  uint8_t state = is_status_pkt ? r.payload[payload_offset::STATE] : 0;
-
   // Build RfPacketInfo
   RfPacketInfo pkt{};
   pkt.timestamp_ms = millis();
@@ -564,8 +557,8 @@ optional<RfPacketInfo> Elero::decode_packet(const uint8_t *buf, size_t buf_len) 
   pkt.channel = r.channel;
   pkt.type = r.type;
   pkt.type2 = r.type2;
-  pkt.command = command;
-  pkt.state = state;
+  pkt.command = r.command;
+  pkt.state = r.state;
   pkt.cnt = r.counter;
   pkt.rssi = r.rssi;
   pkt.lqi = r.lqi;
@@ -598,15 +591,14 @@ void Elero::dispatch_packet(const RfPacketInfo &pkt) {
            static_cast<unsigned long>(pkt.timestamp_ms), pkt.channel, pkt.type2, pkt.hop,
            pkt.rssi, pkt.crc_ok, format_hex_pretty(pkt.raw, pkt.raw_len).c_str());
 
-  // Decode destination-list metadata on the main loop, not in the RF task.
-  const auto parsed = parse_packet(pkt.raw, pkt.raw_len);
-  if (parsed.valid) {
-    ESP_LOGV(TAG_RF, "RX_ROUTE t=%lu bwd=%06lx fwd=%06lx dest_count=%u dest_width=%u dests=%s",
-             static_cast<unsigned long>(pkt.timestamp_ms),
-             static_cast<unsigned long>(parsed.bwd_addr), static_cast<unsigned long>(parsed.fwd_addr),
-             parsed.num_dests, parsed.type > msg_type::ADDR_3BYTE_THRESHOLD ? 3 : 1,
-             format_hex_pretty(pkt.raw + pkt_offset::FIRST_DEST, parsed.dests_len).c_str());
-  }
+  // The FIFO parser already validated all offsets. Avoid decoding the block twice.
+  ESP_LOGV(TAG_RF, "RX_ROUTE t=%lu bwd=%06lx fwd=%06lx dest_count=%u dest_width=%u dests=%s",
+           static_cast<unsigned long>(pkt.timestamp_ms),
+           static_cast<unsigned long>(extract_addr(pkt.raw + pkt_offset::BWD_ADDR)),
+           static_cast<unsigned long>(extract_addr(pkt.raw + pkt_offset::FWD_ADDR)),
+           pkt.raw[pkt_offset::NUM_DESTS], destination_width(pkt.type),
+           format_hex_pretty(pkt.raw + pkt_offset::FIRST_DEST,
+                             pkt.raw[pkt_offset::NUM_DESTS] * destination_width(pkt.type)).c_str());
 
   // Dispatch through unified device registry (state machines, adapters, observers)
   if (this->registry_ != nullptr) {
@@ -646,9 +638,7 @@ bool Elero::send_raw_command(uint32_t dst_addr, uint32_t src_addr, uint8_t chann
   // All raw requests go through the same isolation gate.
   cmd.diagnostic = true;
   if (this->request_tx(nullptr, cmd)) {
-    ++raw_msg_cnt;
-    if (raw_msg_cnt > packet::limits::COUNTER_MAX)
-      raw_msg_cnt = 1;
+    raw_msg_cnt = packet::next_counter(raw_msg_cnt);
     return true;
   }
   return false;

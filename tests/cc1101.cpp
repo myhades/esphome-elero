@@ -28,7 +28,37 @@ struct Fixture : CC1101Driver {
   }
 };
 
+void test_frames();
+
 int main() {
+  test_frames();
+  for (uint32_t start : {10000u, 0xfffffffcu}) {
+    Fixture f(0, true);
+    assert(f.defer_tx(start) && f.defer_tx(start + 7));
+    assert(!f.defer_tx(start + 8));  // bounded even without a falling edge
+    f.pin.high = false;
+    f.ready = true;
+    assert(f.defer_tx(start + 9));
+    f.ready = false;
+    assert(!f.defer_tx(start + 10));
+    assert(f.commands.empty());
+  }
+  {
+    Fixture f(0, false);
+    uint8_t frame[28] = {27};
+    assert(!f.load_and_transmit(frame, sizeof(frame) - 1) && f.commands.empty());
+    assert(f.load_and_transmit(frame, sizeof(frame)) && f.write_bursts == 1);
+    assert(f.poll_tx() == TxPollResult::PENDING);
+    f.done = true;
+    f.reg[CC1101_MARCSTATE] = CC1101_MARCSTATE_TXRX_SWITCH;
+    assert(f.poll_tx() == TxPollResult::PENDING);
+    assert(f.poll_tx() == TxPollResult::PENDING);
+    f.reg[CC1101_MARCSTATE] = CC1101_MARCSTATE_RX;
+    f.reg[CC1101_RXBYTES] = 32;
+    assert(f.poll_tx() == TxPollResult::SUCCESS && f.has_data());
+    assert(f.read_fifo(f.buf, sizeof f.buf) == 32 && f.read_bursts == 1);
+    assert((f.commands == std::vector<uint8_t>{CC1101_SIDLE, CC1101_SFTX, CC1101_STX}));
+  }
   {
     elapsed_us = 0;
     Fixture f(0, false);
@@ -71,6 +101,17 @@ int main() {
     assert(f.next_health_ms(now_ms) == 1);
     assert(f.tick(1) == Health::OK && f.ready);
     assert(f.next_health_ms(now_ms) == 10000);
+  }
+  {
+    Fixture f(0, false);
+    f.reg[CC1101_FSCAL1] = 0xff;
+    assert(f.tick() == Health::OK);
+    f.reg[CC1101_FSCAL1] = 0x3f;
+    assert(f.tick(10000) == Health::STUCK);
+    f.reg[CC1101_FSCAL1] = 0x22;
+    f.recover();
+    assert((f.commands == std::vector<uint8_t>{CC1101_SIDLE, CC1101_SRX}));
+    assert(f.tick(10000) == Health::OK);
   }
   // SWRZ020E: 66 and 67 incoming bytes produce the same observable registers.
   for (uint32_t start : {10000u, 0xfffffff0u}) {

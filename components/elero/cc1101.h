@@ -120,9 +120,9 @@ constexpr uint8_t CC1101_RCCTRL0_STATUS = 0x3D;  // Last RC Oscillator Calibrati
 
 // ─── Default Frequency Registers ─────────────────────────────────────────────
 // Default values for CC1101 frequency registers. Overridable via YAML config.
-// Default: 868.35 MHz (primary Elero frequency). Alternative: 868.95 MHz (FREQ0=0xC0).
+// 26 MHz * 0x21717A / 65536 = 869.52496 MHz (channel 0).
 namespace defaults {
-constexpr uint8_t FREQ0 = 0x7A;  // 868.35 MHz
+constexpr uint8_t FREQ0 = 0x7A;
 constexpr uint8_t FREQ1 = 0x71;
 constexpr uint8_t FREQ2 = 0x21;
 }  // namespace defaults
@@ -157,7 +157,7 @@ constexpr uint8_t CC1101_MARCSTATE_TXFIFO_UFLOW = 0x16;
 constexpr bool marcstate_is_transient(uint8_t marc) {
   return (marc >= CC1101_MARCSTATE_VCOON_MC && marc <= CC1101_MARCSTATE_ENDCAL) ||
          marc == CC1101_MARCSTATE_RX_END || marc == CC1101_MARCSTATE_RX_RST ||
-         marc == CC1101_MARCSTATE_TX_END || marc == CC1101_MARCSTATE_RXTX_SWITCH;
+         marc == CC1101_MARCSTATE_TX_END || marc == CC1101_MARCSTATE_TXRX_SWITCH;
 }
 
 }  // namespace elero

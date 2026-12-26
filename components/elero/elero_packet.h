@@ -29,8 +29,7 @@ namespace esphome::elero::packet {
 // PACKET SIZE LIMITS
 // ═══════════════════════════════════════════════════════════════════════════════
 
-constexpr uint8_t MAX_PACKET_SIZE = 57;       ///< Maximum valid packet length (FCC spec)
-constexpr uint8_t MAX_DESTINATIONS = 20;      ///< Maximum destination count
+constexpr uint8_t MAX_PACKET_SIZE = 60;       ///< Body length accepted by the radio profile
 constexpr uint8_t FIFO_LENGTH = 64;           ///< CC1101 FIFO size
 constexpr uint8_t MIN_PACKET_SIZE = 4;        ///< Minimum valid packet length
 
@@ -81,7 +80,8 @@ constexpr uint8_t COMMAND = 0x6a;             ///< Targeted command to blind
 constexpr uint8_t COMMAND_ALT = 0x69;         ///< Alternate command format
 constexpr uint8_t STATUS = 0xca;              ///< Status response from blind
 constexpr uint8_t STATUS_ALT = 0xc9;          ///< Alternate status format
-constexpr uint8_t ADDR_3BYTE_THRESHOLD = 0x60;  ///< Types > this use 3-byte addressing
+constexpr uint8_t SELECTOR_45 = 0x45;
+constexpr uint8_t SELECTOR_70 = 0x70;
 }  // namespace msg_type
 
 // ═══════════════════════════════════════════════════════════════════════════════
@@ -165,6 +165,10 @@ constexpr uint8_t MAX_COMMAND_QUEUE = 10;     ///< Max commands per blind
 constexpr uint8_t COUNTER_MAX = 255;          ///< Counter wrap-around value
 }  // namespace limits
 
+constexpr uint8_t next_counter(uint8_t current) {
+  return current == limits::COUNTER_MAX ? 1 : current + 1;
+}
+
 // ═══════════════════════════════════════════════════════════════════════════════
 // BUTTON PACKET CONSTANTS (0x44 type — PRESS/RELEASE for dimming)
 // ═══════════════════════════════════════════════════════════════════════════════
@@ -198,6 +202,7 @@ constexpr uint8_t R20_DECREMENT = 0x22;       ///< R20 decrement per byte
 /// All fields are populated if valid==true, otherwise only reject_reason is set.
 struct ParseResult {
   bool valid{false};
+  static constexpr char BAD_CRC[] = "bad_crc";
   const char* reject_reason{nullptr};
 
   // Header fields
@@ -225,8 +230,8 @@ struct ParseResult {
   uint8_t lqi{0};         ///< Link Quality Indicator
   uint8_t crc_ok{0};      ///< CRC status (1=OK)
 
-  // Payload (after decryption)
-  uint8_t payload[10]{0}; ///< Decrypted payload bytes
+  uint8_t prefix[2]{};    ///< Unencoded bytes following the destinations
+  uint8_t payload[8]{};   ///< Decoded block only, excluding tail and radio status
   uint8_t command{0};     ///< Command byte (for command packets)
   uint8_t state{0};       ///< State byte (for status packets)
 };
@@ -255,6 +260,24 @@ inline float calc_rssi(uint8_t raw) {
   }
 }
 
+/// Per matched remote/channel/destination. Copies can take different relay paths.
+/// Keep the first arrival time so a repeat never extends the suppression window.
+struct RecentCommand {
+  bool repeated(uint32_t now, uint8_t type, uint8_t counter, uint8_t command) {
+    if (type_ == type && counter_ == counter && command_ == command && now - first_ms_ < 500U)
+      return true;
+    first_ms_ = now;
+    type_ = type;
+    counter_ = counter;
+    command_ = command;
+    return false;
+  }
+
+ private:
+  uint32_t first_ms_{};
+  uint8_t type_{}, counter_{}, command_{};
+};
+
 /// Check if packet type is a command packet.
 /// @param type Message type byte
 /// @return true if command packet (0x6a or 0x69)
@@ -267,6 +290,12 @@ inline bool is_command_packet(uint8_t type) {
 /// @return true if status packet (0xca or 0xc9)
 inline bool is_status_packet(uint8_t type) {
   return type == msg_type::STATUS || type == msg_type::STATUS_ALT;
+}
+
+inline uint8_t destination_width(uint8_t type) {
+  if (is_command_packet(type) || is_status_packet(type)) return 3;
+  if (type == msg_type::BUTTON || type == msg_type::SELECTOR_45 || type == msg_type::SELECTOR_70) return 1;
+  return 0;
 }
 
 /// Check if packet type is a button packet.
@@ -420,7 +449,7 @@ struct ButtonTxParams {
 /// Button packets differ from targeted (0x6A) packets:
 /// - Length: 27 bytes (vs 29)
 /// - No destination address (broadcasts on channel)
-/// - No payload_1/payload_2 before encrypted section
+/// - Fixed prefix 00 03 before the encoded block
 /// - Encrypted section at offset 20 (vs 22)
 ///
 /// @param params Button command parameters

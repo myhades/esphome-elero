@@ -13,11 +13,14 @@ def test_cc1101(tmp_path):
         pytest.skip("Run in a VS developer shell or install a C++17 compiler")
     root = Path(__file__).resolve().parents[2]
     src = root / "components/elero"
-    for name in ("core/component", "core/log", "core/gpio", "core/helpers", "components/spi/spi"):
+    for name in ("core/hal", "core/component", "core/log", "core/gpio", "core/helpers", "components/spi/spi"):
         stub = tmp_path / "esphome" / (name + ".h")
         stub.parent.mkdir(parents=True, exist_ok=True)
         stub.write_text('#include "fake_radio.h"\n')
-    sources = [src / "cc1101_driver.cpp", src / "cc1101_tx_fsm.cpp", root / "tests/cc1101.cpp"]
+    sources = [
+        src / "cc1101_driver.cpp", src / "cc1101_tx_fsm.cpp", src / "elero_packet.cpp",
+        src / "time_provider.cpp", root / "tests/cc1101.cpp", root / "tests/frames.cpp",
+    ]
     exe = tmp_path / "radio.exe"
     if Path(compiler).stem.lower() == "cl":
         flags = ["/nologo", "/utf-8", "/EHsc", "/std:c++17", f"/Fe:{exe}"]

@@ -99,6 +99,9 @@ class RadioDriver {
   /// Reads the IRQ flag but does NOT clear it (caller clears after read_fifo).
   virtual bool has_data() = 0;
 
+  /// Defer a queued TX while a frame is arriving. Implementations must bound the wait.
+  virtual bool defer_tx(uint32_t now) { return has_data(); }
+
   /// Read raw bytes from the RX FIFO.
   /// Handles overflow detection internally (returns 0 on overflow).
   /// @param buf Output buffer

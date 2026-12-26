@@ -31,6 +31,7 @@ struct RfMeta {
     uint32_t last_check_queued_ms{0};
     float    last_rssi{0.0f};
     uint8_t  last_state_raw{0};
+    packet::RecentCommand remote_command;
 };
 
 // ═══════════════════════════════════════════════════════════════════════════════

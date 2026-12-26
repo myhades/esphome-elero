@@ -1,6 +1,7 @@
 #pragma once
 #include "cc1101.h"
 #include <cassert>
+#include <cstddef>
 #include <vector>
 
 #define ESP_LOGCONFIG(...)
@@ -43,6 +44,15 @@ template<int...> struct SPIDevice {
   void spi_setup() {}
   void enable() { assert(!selected); selected = true; pos = 0; writing = false; }
   void disable() { assert(selected); selected = false; }
+  unsigned read_bursts{}, write_bursts{};
+  void read_array(uint8_t *buf, size_t len) {
+    ++read_bursts;
+    for (size_t i = 0; i < len; ++i) buf[i] = read_byte();
+  }
+  void write_array(const uint8_t *buf, size_t len) {
+    ++write_bursts;
+    for (size_t i = 0; i < len; ++i) write_byte(buf[i]);
+  }
   void write_byte(uint8_t value) {
     assert(selected);
     if (!writing) address = value & 0x3f;
@@ -82,6 +92,7 @@ template<int...> struct SPIDevice {
       assert(reg[CC1101_MARCSTATE] == CC1101_MARCSTATE_IDLE);
       if (!fail_flush) reg[CC1101_RXBYTES] = 0;
     }
+    if (cmd == CC1101_STX) reg[CC1101_MARCSTATE] = CC1101_MARCSTATE_TX;
     if (cmd == CC1101_SRX && !fail_rx) reg[CC1101_MARCSTATE] = CC1101_MARCSTATE_RX;
     return 0;
   }
