@@ -34,9 +34,15 @@ CONFIG_SCHEMA = cv.All(
 FINAL_VALIDATE_SCHEMA = spi.final_validate_device_schema("elero", require_mosi=True, require_miso=True)
 
 
+def FILTER_SOURCE_FILES():
+    if "cover/elero" not in CORE.loaded_platforms:
+        yield from ("runtime/cover.h", "runtime/cover.cpp", "runtime/cover_sm.h", "runtime/cover_sm.cpp")
+    if "button/elero" not in CORE.loaded_platforms:
+        yield "runtime/buttons.h"
+
+
 async def to_code(config):
-    # Include the C++ driver/ and protocol/ directories. ESPHome loads the
-    # Python platform packages (cover, button, sensors) independently.
+    # Collect C++ sources from driver/, protocol/ and runtime/.
     loader.get_component("elero").recursive_sources = True
     var = cg.new_Pvariable(config[CONF_ID])
     await cg.register_component(var, config)

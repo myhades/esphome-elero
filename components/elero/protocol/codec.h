@@ -2,7 +2,7 @@
 
 #include <cstdint>
 
-/// @file elero_protocol.h
+/// @file codec.h
 /// @brief Pure functions for Elero RF protocol encoding/decoding.
 ///
 /// These functions are extracted from the Elero class to enable unit testing
@@ -19,8 +19,8 @@ namespace elero {
 namespace protocol {
 
 // ─── Crypto Constants ────────────────────────────────────────────────────────
-// These are defined here (not imported from elero_packet.h) because
-// elero_packet.h includes elero_protocol.h - circular dependency avoidance.
+// These are defined here (not imported from packet.h) because
+// packet.h includes codec.h - circular dependency avoidance.
 namespace crypto_local {
 constexpr uint8_t R20_INITIAL = 0xFE;       ///< Initial R20 value for encoding
 constexpr uint8_t R20_SECOND = 0xBA;        ///< Second R20 value (after first 2 bytes)

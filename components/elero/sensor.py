@@ -2,8 +2,8 @@ import esphome.codegen as cg
 import esphome.config_validation as cv
 from esphome.components import sensor
 
-from .. import elero
-from ..cover import YamlCover
+from . import elero
+from .cover import YamlCover
 
 DEPENDENCIES = ["elero"]
 STATS = {

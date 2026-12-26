@@ -1,6 +1,6 @@
-#include "protocol/command_sender.h"
-#include "protocol/elero_profile.h"
-#include "cover/cover_sm.h"
+#include "runtime/command_sender.h"
+#include "protocol/profile.h"
+#include "runtime/cover_sm.h"
 #include <cassert>
 #include <cstring>
 

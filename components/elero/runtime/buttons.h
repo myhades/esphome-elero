@@ -1,6 +1,6 @@
 #pragma once
 #include "esphome/components/button/button.h"
-#include "../cover/yaml_cover.h"
+#include "cover.h"
 
 namespace esphome::elero {
 

@@ -1,6 +1,6 @@
 #pragma once
 
-#include "../elero.h"
+#include "hub.h"
 #include "cover_sm.h"
 #include "esphome/components/cover/cover.h"
 #ifdef USE_SENSOR

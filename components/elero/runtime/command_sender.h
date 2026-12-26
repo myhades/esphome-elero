@@ -1,6 +1,6 @@
 #pragma once
 
-#include "elero_packet.h"
+#include "../protocol/packet.h"
 #include "esphome/core/hal.h"
 #include <atomic>
 #include "esphome/core/log.h"

@@ -1,6 +1,6 @@
 #pragma once
 
-#include "elero_packet.h"
+#include "packet.h"
 
 namespace esphome::elero {
 

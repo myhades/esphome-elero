@@ -2,8 +2,8 @@ import esphome.codegen as cg
 import esphome.config_validation as cv
 from esphome.components import button
 
-from .. import elero_ns
-from ..cover import YamlCover
+from . import elero_ns
+from .cover import YamlCover
 
 DEPENDENCIES = ["elero"]
 RefreshButton = elero_ns.class_("RefreshButton", button.Button)

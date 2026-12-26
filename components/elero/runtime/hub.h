@@ -2,9 +2,9 @@
 
 #include "esphome/core/component.h"
 #include "esphome/core/hal.h"
-#include "driver/cc1101_driver.h"
-#include "protocol/command_sender.h"
-#include "protocol/elero_profile.h"
+#include "../driver/cc1101_driver.h"
+#include "command_sender.h"
+#include "../protocol/profile.h"
 #include "esphome/core/optional.h"
 #include <vector>
 #include <atomic>

@@ -1,7 +1,7 @@
-#include "elero.h"
-#include "protocol/elero_packet.h"
+#include "hub.h"
+#include "../protocol/packet.h"
 #ifdef USE_ELERO_COVER
-#include "cover/yaml_cover.h"
+#include "cover.h"
 #endif
 #include "esphome/core/log.h"
 #include "esphome/core/hal.h"

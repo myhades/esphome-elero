@@ -2,7 +2,7 @@ import esphome.codegen as cg
 import esphome.config_validation as cv
 from esphome.components import text_sensor
 
-from ..cover import YamlCover
+from .cover import YamlCover
 
 DEPENDENCIES = ["elero"]
 FIELDS = ("rf_state", "position_source", "transition_reason")

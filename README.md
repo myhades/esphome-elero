@@ -35,14 +35,15 @@ tilt commands and `tilt: true`.
 
 ## Code layout
 
-All sources live in [components/elero](components/elero).
+ESPHome loads [components/elero](components/elero) from the GitHub shorthand above.
+`__init__.py` registers the radio. The four platform modules (`cover.py`,
+`button.py`, `sensor.py` and `text_sensor.py`) validate YAML and generate C++ bindings.
 
-| Files | Responsibility |
+| C++ sources | Responsibility |
 | --- | --- |
-| [driver/](components/elero/driver) | CC1101 SPI, reset, calibration, FIFO status, TX state machine and recovery |
-| [protocol/](components/elero/protocol) | Elero framing, receiver matching, command profiles, queue and retries |
-| `elero.h`, `elero.cpp` | ESPHome hub, interrupts, RF task, burst scheduling and diagnostics |
-| `cover/`, `button/`, `sensor/`, `text_sensor/` | Travel state and native ESPHome entities |
+| [driver/](components/elero/driver) | CC1101 SPI, reset, calibration, FIFO handling, transmission and recovery |
+| [protocol/](components/elero/protocol) | Elero codec, packet framing, receiver matching and command profiles |
+| [runtime/](components/elero/runtime) | ESPHome hub, interrupts, RF task, command queue, travel state and entity controls |
 
 ## Development
 

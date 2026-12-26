@@ -1,4 +1,4 @@
-/// @file elero_packet.h
+/// @file packet.h
 /// @brief Elero packet layout and framing for the CC1101 FIFO.
 ///
 /// Quick Reference - TX Packet (30 bytes):
@@ -14,7 +14,7 @@
 #include <cstdint>
 #include <cstddef>
 #include "../driver/cc1101_frame.h"
-#include "elero_protocol.h"
+#include "codec.h"
 
 namespace esphome::elero::packet {
 

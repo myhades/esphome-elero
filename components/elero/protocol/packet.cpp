@@ -1,7 +1,7 @@
-/// @file elero_packet.cpp
+/// @file packet.cpp
 /// @brief Implementation of packet parsing functions.
 
-#include "elero_packet.h"
+#include "packet.h"
 #include <cstring>
 
 namespace esphome::elero::packet {

@@ -5,7 +5,7 @@ import esphome.config_validation as cv
 from esphome.components import cover
 from esphome.const import CONF_ID
 
-from .. import elero, elero_ns
+from . import elero, elero_ns
 
 DEPENDENCIES = ["elero"]
 YamlCover = elero_ns.class_("YamlCover", cover.Cover, cg.Component)

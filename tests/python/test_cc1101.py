@@ -20,8 +20,8 @@ def test_cc1101(tmp_path):
     sources = [
         src / "driver/cc1101_driver.cpp",
         src / "driver/cc1101_tx_fsm.cpp",
-        src / "protocol/elero_packet.cpp",
-        src / "cover/cover_sm.cpp",
+        src / "protocol/packet.cpp",
+        src / "runtime/cover_sm.cpp",
         root / "tests/cc1101.cpp",
         root / "tests/frames.cpp",
     ]

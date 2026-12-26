@@ -1,5 +1,11 @@
-"""Optional smoke checks: configuration and actual ESPHome code generation only."""
+"""Validate platform loading and generated ESPHome sources without a device."""
 
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+import yaml
 from elero.cover import ACTION_SCHEMA
 
 
@@ -9,27 +15,29 @@ def test_frame_headers():
         assert (action["type2"], action["hop"]) == (type2, hop)
 
 
-def test_complete_native_codegen(tmp_path):
-    """Exercise actual ESPHome loading, validation, entity registration and actions."""
-    import subprocess
-    import sys
-    from pathlib import Path
-
-    import yaml
-
+@pytest.fixture
+def config():
     root = Path(__file__).resolve().parents[2]
     config = yaml.safe_load((root / "tests/test.esp32-s3-n16r8.yaml").read_text(encoding="utf-8"))
     config["external_components"][0]["source"]["path"] = str(root / "components")
+    return config
+
+
+def generate(config, tmp_path):
     config["esphome"]["build_path"] = str(tmp_path / "build")
-    device = config["cover"][0]
-    device.update(state_strategy="timed", open_duration="27s", close_duration="29s")
     path = tmp_path / "test.yaml"
     path.write_text(yaml.safe_dump(config, sort_keys=False))
     result = subprocess.run(
         [sys.executable, "-m", "esphome", "compile", "--only-generate", str(path)], capture_output=True, text=True
     )
     assert result.returncode == 0, result.stdout + result.stderr
-    source = (tmp_path / "build/src/main.cpp").read_text(encoding="utf-8")
+    return tmp_path / "build/src"
+
+
+def test_complete_native_codegen(config, tmp_path):
+    config["cover"][0].update(state_strategy="timed", open_duration="27s", close_duration="29s")
+    src = generate(config, tmp_path)
+    source = (src / "main.cpp").read_text(encoding="utf-8")
     assert source.count("App.register_cover(") == 1
     assert "set_travel_times(27000, 29000, 2000)" in source
     assert ".up = elero::RfAction{" in source and ".command = 33" in source
@@ -45,11 +53,23 @@ def test_complete_native_codegen(tmp_path):
     assert ".supports_tilt = false" in source
     assert ".tilt_up =" not in source
     assert "debug_send(command, frame_type, type2, hop" in source
-    generated = tmp_path / "build/src/esphome/components/elero"
-    component = root / "components/elero"
-    for folder in ("driver", "protocol", "cover", "button"):
-        headers_and_sources = [f for f in (component / folder).iterdir() if f.suffix in {".h", ".cpp"}]
-        assert headers_and_sources
-        for file in headers_and_sources:
-            assert (generated / folder / file.name).is_file()
-            assert not (generated / file.name).exists()
+    generated = src / "esphome/components/elero"
+    component = Path(__file__).resolve().parents[2] / "components/elero"
+
+    def sources(folder):
+        return {f.relative_to(folder) for f in folder.rglob("*") if f.suffix in {".h", ".cpp"}}
+
+    assert sources(generated) == sources(component)
+
+
+@pytest.mark.parametrize("with_cover", [False, True])
+def test_optional_platforms(config, tmp_path, with_cover):
+    for key in ("api", "button", "sensor", "text_sensor"):
+        del config[key]
+    if not with_cover:
+        del config["cover"]
+    runtime = generate(config, tmp_path) / "esphome/components/elero/runtime"
+    assert (runtime / "hub.cpp").is_file()
+    assert not (runtime / "buttons.h").exists()
+    for name in ("cover.cpp", "cover.h", "cover_sm.cpp", "cover_sm.h"):
+        assert (runtime / name).is_file() == with_cover

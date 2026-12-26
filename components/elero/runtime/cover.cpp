@@ -1,4 +1,4 @@
-#include "yaml_cover.h"
+#include "cover.h"
 #include "esphome/core/log.h"
 
 namespace esphome::elero {
