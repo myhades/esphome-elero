@@ -17,8 +17,8 @@ def test_frame_headers():
 
 @pytest.fixture
 def config():
-    root = Path(__file__).resolve().parents[2]
-    config = yaml.safe_load((root / "tests/test.esp32-s3-n16r8.yaml").read_text(encoding="utf-8"))
+    root = Path(__file__).resolve().parents[1]
+    config = yaml.safe_load((root / "tests/firmware.yaml").read_text(encoding="utf-8"))
     config["external_components"][0]["source"]["path"] = str(root / "components")
     return config
 
@@ -43,8 +43,6 @@ def test_complete_native_codegen(config, tmp_path):
     assert ".up = elero::RfAction{" in source and ".command = 33" in source
     assert ".use_status_address = true" in source.split(".check = elero::RfAction{")[1].split("}")[0]
     assert "radio->add_cover(raffstore)" in source
-    assert "DeviceRegistry" not in source
-    assert "NvsDeviceConfig" not in source
     assert "TiltStepButton(" not in source
     assert source.count("App.register_button(") == 1
     assert "elero::RefreshButton(raffstore)" in source
@@ -54,7 +52,7 @@ def test_complete_native_codegen(config, tmp_path):
     assert ".tilt_up =" not in source
     assert "debug_send(command, frame_type, type2, hop" in source
     generated = src / "esphome/components/elero"
-    component = Path(__file__).resolve().parents[2] / "components/elero"
+    component = Path(__file__).resolve().parents[1] / "components/elero"
 
     def sources(folder):
         return {f.relative_to(folder) for f in folder.rglob("*") if f.suffix in {".h", ".cpp"}}

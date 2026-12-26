@@ -1,4 +1,4 @@
-"""Exercise the actual driver and TX state machine against a scripted SPI bus."""
+"""Run the CC1101, frame and motion tests with a simulated SPI bus."""
 
 import shutil
 import subprocess
@@ -7,11 +7,11 @@ from pathlib import Path
 import pytest
 
 
-def test_cc1101(tmp_path):
+def test_native(tmp_path):
     compiler = shutil.which("cl") or shutil.which("g++") or shutil.which("clang++")
     if not compiler:
-        pytest.skip("Run in a VS developer shell or install a C++17 compiler")
-    root = Path(__file__).resolve().parents[2]
+        pytest.fail("Run in a VS developer shell or install a C++17 compiler")
+    root = Path(__file__).resolve().parents[1]
     src = root / "components/elero"
     for name in ("core/hal", "core/component", "core/log", "core/gpio", "core/helpers", "components/spi/spi"):
         stub = tmp_path / "esphome" / (name + ".h")

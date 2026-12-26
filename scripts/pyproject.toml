@@ -1,8 +1,6 @@
 [project]
 name = "esphome-elero"
 version = "0.2.0"
-description = "ESPHome external component for Elero wireless blinds"
-readme = "../README.md"
 requires-python = ">=3.12,<3.15"
 dependencies = []
 
@@ -19,29 +17,15 @@ environments = ["sys_platform != 'darwin' or platform_machine != 'x86_64'"]
 
 [tool.ruff]
 line-length = 120
-target-version = "py311"
+target-version = "py312"
 
 [tool.ruff.lint]
-select = [
-    "E",   # pycodestyle errors
-    "W",   # pycodestyle warnings
-    "F",   # pyflakes
-    "I",   # isort
-    "B",   # flake8-bugbear
-    "C4",  # flake8-comprehensions
-    "UP",  # pyupgrade
-]
-ignore = [
-    "E501",  # line too long (handled by formatter)
-    "B008",  # do not perform function calls in argument defaults (ESPHome pattern)
-]
+select = ["E", "W", "F", "I", "B", "C4", "UP"]
+ignore = ["E501"]
 
 [tool.ruff.lint.isort]
 known-first-party = ["esphome"]
 
 [tool.pytest.ini_options]
-testpaths = ["../tests/python"]
-
-[tool.ruff.format]
-quote-style = "double"
-indent-style = "space"
+testpaths = ["../tests"]
+pythonpath = ["../components"]

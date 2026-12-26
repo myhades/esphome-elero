@@ -1,22 +1,41 @@
-name: Optional firmware build
-on: workflow_dispatch
+name: CI
+on:
+  push:
+    branches: [main]
+    paths-ignore: ['**.md']
+  pull_request:
+    paths-ignore: ['**.md']
+  workflow_dispatch:
+
 permissions:
   contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
-  firmware:
+  verify:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: scripts
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          python-version: '3.12'
-      - uses: astral-sh/setup-uv@v6
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
-          version: '0.12.5'
+          version: "0.12.5"
+          python-version: "3.12"
+          enable-cache: true
           cache-dependency-glob: scripts/uv.lock
-      - run: uv sync --project scripts --locked
-      - run: uv run --project scripts --frozen esphome compile tests/test.esp32-s3-n16r8.yaml
-      - uses: actions/upload-artifact@v4
-        with:
-          name: raffstore-n16r8
-          path: tests/.esphome/build/test-esp32-s3-n16r8/build/firmware*.bin
+      - name: Check Python
+        run: |
+          uv run --locked ruff check --config pyproject.toml ../components ../tests/*.py dev.py
+          uv run --locked ruff format --check --config pyproject.toml ../components ../tests/*.py dev.py
+      - name: Test driver, protocol and ESPHome code generation
+        run: uv run --locked pytest -q
+      - name: Compile ESP32-S3 firmware
+        run: uv run --locked esphome compile ../tests/firmware.yaml
