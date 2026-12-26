@@ -1,4 +1,5 @@
 """CC1101 hub for statically configured Raffstore covers."""
+
 import hashlib
 from pathlib import Path
 
@@ -13,21 +14,21 @@ DEPENDENCIES = ["spi", "esp32"]
 elero_ns = cg.esphome_ns.namespace("elero")
 elero = elero_ns.class_("Elero", cg.Component)
 CC1101Driver = elero_ns.class_("CC1101Driver", spi.SPIDevice)
-DeviceRegistry = elero_ns.class_("DeviceRegistry")
-OutputAdapter = elero_ns.class_("OutputAdapter")
-CONF_REGISTRY_ID = "registry_id"
 
 CONFIG_SCHEMA = cv.All(
     cv.require_esphome_version(2026, 9, 1),
-    cv.Schema({
-        cv.GenerateID(): cv.declare_id(elero),
-        cv.GenerateID(CONF_REGISTRY_ID): cv.declare_id(DeviceRegistry),
-        cv.GenerateID("driver_id"): cv.declare_id(CC1101Driver),
-        cv.Required("gdo0_pin"): pins.gpio_input_pin_schema,
-        cv.Optional("freq0", default=0x7A): cv.hex_uint8_t,
-        cv.Optional("freq1", default=0x71): cv.hex_uint8_t,
-        cv.Optional("freq2", default=0x21): cv.hex_uint8_t,
-    }).extend(cv.COMPONENT_SCHEMA).extend(spi.spi_device_schema(cs_pin_required=True)),
+    cv.Schema(
+        {
+            cv.GenerateID(): cv.declare_id(elero),
+            cv.GenerateID("driver_id"): cv.declare_id(CC1101Driver),
+            cv.Required("gdo0_pin"): pins.gpio_input_pin_schema,
+            cv.Optional("freq0", default=0x7A): cv.hex_uint8_t,
+            cv.Optional("freq1", default=0x71): cv.hex_uint8_t,
+            cv.Optional("freq2", default=0x21): cv.hex_uint8_t,
+        }
+    )
+    .extend(cv.COMPONENT_SCHEMA)
+    .extend(spi.spi_device_schema(cs_pin_required=True)),
 )
 
 FINAL_VALIDATE_SCHEMA = spi.final_validate_device_schema("elero", require_mosi=True, require_miso=True)
@@ -54,7 +55,3 @@ async def to_code(config):
             digest.update(source.relative_to(root).as_posix().encode())
             digest.update(source.read_bytes().replace(b"\r\n", b"\n"))
     cg.add(var.set_version(f"raffstore+{digest.hexdigest()[:12]}"))
-    registry = cg.new_Pvariable(config[CONF_REGISTRY_ID])
-    cg.add(registry.set_yaml_mode(True))
-    cg.add(registry.set_hub(var))
-    cg.add(var.set_registry(registry))

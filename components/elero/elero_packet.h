@@ -1,13 +1,5 @@
 /// @file elero_packet.h
-/// @brief Pure packet parsing functions for testability.
-///
-/// This module extracts packet parsing logic from Elero::interpret_msg()
-/// into pure functions that can be unit tested without ESPHome dependencies.
-///
-/// This is the **single source of truth** for all Elero RF protocol constants.
-/// All magic numbers should be defined here and imported elsewhere.
-///
-/// @see docs/PACKET_STRUCTURE.md for complete packet layout documentation.
+/// @brief Elero packet layout and framing for the CC1101 FIFO.
 ///
 /// Quick Reference - TX Packet (30 bytes):
 ///   [0]=len [1]=cnt [2]=type [3-4]=type2,hop [5]=sys [6]=ch
@@ -21,6 +13,7 @@
 
 #include <cstdint>
 #include <cstddef>
+#include "cc1101.h"
 #include "elero_protocol.h"
 
 namespace esphome::elero::packet {
@@ -29,8 +22,6 @@ namespace esphome::elero::packet {
 // PACKET SIZE LIMITS
 // ═══════════════════════════════════════════════════════════════════════════════
 
-constexpr uint8_t MAX_PACKET_SIZE = 60;       ///< Body length accepted by the radio profile
-constexpr uint8_t FIFO_LENGTH = 64;           ///< CC1101 FIFO size
 constexpr uint8_t MIN_PACKET_SIZE = 4;        ///< Minimum valid packet length
 
 // ═══════════════════════════════════════════════════════════════════════════════
@@ -39,43 +30,13 @@ constexpr uint8_t MIN_PACKET_SIZE = 4;        ///< Minimum valid packet length
 
 constexpr int8_t RSSI_OFFSET = -74;           ///< CC1101 RSSI offset (dBm)
 constexpr uint8_t RSSI_SIGN_BIT = 127;        ///< Two's complement threshold
-constexpr uint8_t RSSI_DIVISOR = 2;           ///< Divisor for raw RSSI value
-
-// ═══════════════════════════════════════════════════════════════════════════════
-// CC1101 STATUS BYTE MASKS (SPI read status)
-// ═══════════════════════════════════════════════════════════════════════════════
-
-namespace cc1101_status {
-// ── RXBYTES / TXBYTES register value masks ──
-constexpr uint8_t RXBYTES_OVERFLOW_BIT = 0x80; ///< Bit 7 of RXBYTES register: RXFIFO overflow
-constexpr uint8_t BYTE_COUNT_MASK = 0x7F;     ///< RXBYTES/TXBYTES count (bits 6:0)
-
-// ── SPI status byte layout (returned with every SPI transaction) ──
-//   Bit 7:    CHIP_RDY (0 = crystal stable, 1 = not ready)
-//   Bits 6:4: STATE (000=IDLE, 001=RX, 010=TX, 011=FSTXON,
-//             100=CAL, 101=SETTLING, 110=RXFIFO_OVF, 111=TXFIFO_UFL)
-//   Bits 3:0: FIFO_BYTES_AVAILABLE
-constexpr uint8_t SPI_CHIP_RDY = 0x80;           ///< Bit 7: chip not ready when set
-constexpr uint8_t SPI_STATE_MASK = 0x70;          ///< Bits 6:4: radio state
-constexpr uint8_t SPI_STATE_RXFIFO_OVERFLOW = 0x60;  ///< STATE=110: RXFIFO overflow
-constexpr uint8_t SPI_STATE_TXFIFO_UNDERFLOW = 0x70; ///< STATE=111: TXFIFO underflow
-
-// ── Other register value masks ──
-constexpr uint8_t MARCSTATE_MASK = 0x1F;      ///< MARCSTATE value mask (bits 4:0)
-constexpr uint8_t LQI_MASK = 0x7F;            ///< LQI value mask (bits 6:0)
-constexpr uint8_t CRC_OK_BIT = 0x80;          ///< CRC OK flag (bit 7, in LQI byte)
-
-// ── VERSION register expected values ──
-constexpr uint8_t VERSION_NOT_CONNECTED_LOW = 0x00;   ///< VERSION reads 0x00 when chip absent
-constexpr uint8_t VERSION_NOT_CONNECTED_HIGH = 0xFF;  ///< VERSION reads 0xFF when chip absent
-}  // namespace cc1101_status
 
 // ═══════════════════════════════════════════════════════════════════════════════
 // MESSAGE TYPE CONSTANTS
 // ═══════════════════════════════════════════════════════════════════════════════
 
 namespace msg_type {
-constexpr uint8_t BUTTON = 0x44;              ///< Button press/release (broadcast)
+constexpr uint8_t BUTTON = 0x44;              ///< Channel-addressed button
 constexpr uint8_t COMMAND = 0x6a;             ///< Targeted command to blind
 constexpr uint8_t COMMAND_ALT = 0x69;         ///< Alternate command format
 constexpr uint8_t STATUS = 0xca;              ///< Status response from blind
@@ -89,7 +50,7 @@ constexpr uint8_t SELECTOR_70 = 0x70;
 // ═══════════════════════════════════════════════════════════════════════════════
 
 namespace command {
-constexpr uint8_t CHECK = 0x00;               ///< Request status (no movement)
+constexpr uint8_t CHECK = 0x00;               ///< Explicit status request
 constexpr uint8_t STOP = 0x10;                ///< Stop movement
 constexpr uint8_t UP = 0x20;                  ///< Move up / open
 constexpr uint8_t TILT = 0x24;                ///< Tilt position
@@ -118,8 +79,6 @@ constexpr uint8_t MOVING_DOWN = 0x0b;         ///< Currently moving down
 constexpr uint8_t STOPPED = 0x0d;             ///< Stopped (after movement)
 constexpr uint8_t TOP_TILT = 0x0e;            ///< Open + tilted
 constexpr uint8_t BOTTOM_TILT = 0x0f;         ///< Closed + tilted / Light off
-constexpr uint8_t LIGHT_OFF = 0x0f;           ///< Light off (alias for BOTTOM_TILT)
-constexpr uint8_t LIGHT_ON = 0x10;            ///< Light on
 }  // namespace state
 
 // ═══════════════════════════════════════════════════════════════════════════════
@@ -140,17 +99,9 @@ constexpr uint8_t DEST_COUNT = 0x01;          ///< Single destination
 // ═══════════════════════════════════════════════════════════════════════════════
 
 namespace timing {
-constexpr uint32_t POLL_INTERVAL_MOVING = 2000;   ///< Poll every 2s while moving
-constexpr uint32_t DELAY_SEND_PACKETS = 50;       ///< 50ms between targeted packet repeats
-constexpr uint32_t TIMEOUT_MOVEMENT = 120000;     ///< Max 2min movement timeout
-constexpr uint32_t POLL_OFFSET_SPACING = 5000;    ///< 5s spacing between blind polls
 constexpr uint32_t TX_PENDING_TIMEOUT = 500;      ///< TX completion timeout
-constexpr uint32_t RADIO_WATCHDOG_INTERVAL = 10000; ///< Idle radio health check interval (ms)
-constexpr uint32_t PUBLISH_THROTTLE_MS = 1000;    ///< Throttle state publishes during movement/dimming
-constexpr uint32_t DEFAULT_POLL_INTERVAL_MS = 300000;  ///< Default poll interval (5 min)
+constexpr uint32_t PUBLISH_THROTTLE_MS = 1000;    ///< Throttle state publishes during movement
 constexpr uint32_t MAX_BACKOFF_MS = 400;          ///< Maximum TX retry backoff delay
-constexpr uint32_t POST_STOP_COOLDOWN_MS = 3000;  ///< Ignore RF "still moving" after STOP for 3s
-constexpr uint32_t RESPONSE_WAIT_MS = 2000;        ///< Wait for blind response before polling
 }  // namespace timing
 
 // ═══════════════════════════════════════════════════════════════════════════════
@@ -159,8 +110,7 @@ constexpr uint32_t RESPONSE_WAIT_MS = 2000;        ///< Wait for blind response 
 
 namespace limits {
 constexpr uint8_t SEND_RETRIES = 3;           ///< Max TX retry attempts
-constexpr uint8_t SEND_PACKETS = 2;           ///< Packets sent per command
-constexpr uint8_t CHECK_PACKETS = 1;          ///< Single CHECK suffices — blind is listening, retry via poll interval
+constexpr uint8_t CHECK_PACKETS = 1;          ///< One frame per explicit status request
 constexpr uint8_t MAX_COMMAND_QUEUE = 10;     ///< Max commands per blind
 constexpr uint8_t COUNTER_MAX = 255;          ///< Counter wrap-around value
 }  // namespace limits
@@ -170,18 +120,15 @@ constexpr uint8_t next_counter(uint8_t current) {
 }
 
 // ═══════════════════════════════════════════════════════════════════════════════
-// BUTTON PACKET CONSTANTS (0x44 type — PRESS/RELEASE for dimming)
+// CHANNEL BUTTON PACKETS (0x44)
 // ═══════════════════════════════════════════════════════════════════════════════
 
 namespace button {
-constexpr uint8_t RELEASE = 0x00;                 ///< Release command byte (stops dimming)
 constexpr uint8_t PACKETS = 3;                    ///< 3 packets per button phase
 constexpr uint32_t INTER_PACKET_MS = 10;          ///< Minimum quiet time after a frame
 constexpr uint8_t MSG_LENGTH = 0x1B;              ///< Button packet length (27 bytes)
 constexpr uint8_t TYPE2 = 0x10;                   ///< type2 for button packets
 constexpr uint8_t HOP = 0x00;                     ///< hop count for button packets
-constexpr uint8_t GROUP_BASE_LENGTH = 26;         ///< Group 0x44 base length (len = 26 + N)
-constexpr uint8_t GROUP_CHANNEL = 0x00;           ///< Channel byte for group packets (group marker)
 
 // Target the median completion spacing of working Raffstore bursts (36-43 ms).
 // Anchor each repeat to its actual start. A delayed frame must not cause catch-up TX.
@@ -216,9 +163,6 @@ struct Burst {
 namespace crypto {
 constexpr uint16_t MULT = 0x708f;             ///< Encryption multiplier
 constexpr uint16_t MASK = 0xffff;             ///< 16-bit mask
-constexpr uint8_t R20_INITIAL = 0xFE;         ///< Initial R20 value for encoding
-constexpr uint8_t R20_SECOND = 0xBA;          ///< Second R20 value (after first 2 bytes)
-constexpr uint8_t R20_DECREMENT = 0x22;       ///< R20 decrement per byte
 }  // namespace crypto
 
 // ─── Parse Result ───────────────────────────────────────────────────────────
@@ -334,10 +278,6 @@ inline bool is_button_packet(uint8_t type) {
 
 /// Parse a raw RF packet from the CC1101 FIFO.
 ///
-/// This function validates the packet structure, extracts all fields,
-/// and decrypts the payload. It mirrors the logic from Elero::interpret_msg()
-/// but returns a structured result instead of performing side effects.
-///
 /// @param raw Pointer to raw packet data (from CC1101 FIFO)
 /// @param raw_len Length of raw data in buffer
 /// @return ParseResult with all fields populated if valid
@@ -351,8 +291,6 @@ ParseResult parse_packet(const uint8_t* raw, size_t raw_len);
 constexpr uint8_t TX_MSG_LENGTH = 0x1d;                  ///< Fixed message length (29 bytes)
 constexpr uint16_t TX_CRYPTO_MULT = crypto::MULT;        ///< Encryption multiplier
 constexpr uint16_t TX_CRYPTO_MASK = crypto::MASK;        ///< 16-bit mask
-constexpr uint8_t TX_SYS_ADDR = defaults::SYS_ADDR;      ///< System address byte
-constexpr uint8_t TX_DEST_COUNT = defaults::DEST_COUNT;  ///< Single destination
 
 /// Packet header offsets (shared by TX and RX — bytes 0-16 are identical)
 namespace pkt_offset {
@@ -370,37 +308,11 @@ constexpr size_t NUM_DESTS = 16;    // Number of destinations
 constexpr size_t FIRST_DEST = 17;   // Start of destination address(es)
 }  // namespace pkt_offset
 
-/// TX-specific offsets (fixed layout: always 1 destination, 3-byte addressing)
-/// For RX, destination count varies so offsets 17+ are computed dynamically.
-namespace tx_offset {
-// Header aliases (re-exported for convenience in TX building code)
-constexpr size_t LENGTH = pkt_offset::LENGTH;
-constexpr size_t COUNTER = pkt_offset::COUNTER;
-constexpr size_t TYPE = pkt_offset::TYPE;
-constexpr size_t TYPE2 = pkt_offset::TYPE2;
-constexpr size_t HOP = pkt_offset::HOP;
-constexpr size_t SYS = pkt_offset::SYS;
-constexpr size_t CHANNEL = pkt_offset::CHANNEL;
-constexpr size_t SRC_ADDR = pkt_offset::SRC_ADDR;
-constexpr size_t BWD_ADDR = pkt_offset::BWD_ADDR;
-constexpr size_t FWD_ADDR = pkt_offset::FWD_ADDR;
-constexpr size_t NUM_DESTS = pkt_offset::NUM_DESTS;
-constexpr size_t DST_ADDR = pkt_offset::FIRST_DEST;
-// Fixed offsets for single-destination TX
-constexpr size_t PAYLOAD = 20;      // Payload start (payload_1, payload_2)
-constexpr size_t CRYPTO_CODE = 22;  // Start of 8-byte encrypted section
-}  // namespace tx_offset
-
-/// Button TX-specific offsets (0x44 type, no dst_addr, shorter packet)
-namespace btn_offset {
-constexpr size_t CHANNEL_DEST = 17;  // Channel byte (replaces dst_addr)
-constexpr size_t ZERO_BYTE = 18;     // Always 0x00
-constexpr size_t FIXED_03 = 19;      // Always 0x03
-constexpr size_t CRYPTO_CODE = 20;   // Start of 8-byte encrypted section
-}  // namespace btn_offset
-
 /// Address size in bytes (big-endian 24-bit addresses)
 constexpr size_t ADDR_SIZE = 3;
+static_assert(pkt_offset::FIRST_DEST + ADDR_SIZE + 2 + sizeof(ParseResult::payload) == TX_MSG_LENGTH + 1);
+static_assert(pkt_offset::FIRST_DEST + 1 + 2 + sizeof(ParseResult::payload) == button::MSG_LENGTH + 1);
+static_assert(TX_MSG_LENGTH <= CC1101_MAX_BODY && button::MSG_LENGTH <= CC1101_MAX_BODY);
 
 /// Use only with a parsed RX frame and its validated destination byte count.
 /// A group retry may omit receivers that already responded.
@@ -412,24 +324,19 @@ inline bool command_targets(uint8_t type, const uint8_t *raw, size_t dests_len, 
   return false;
 }
 
-/// CC1101 appends 2 bytes after packet data: RSSI (1 byte) + LQI with CRC bit (1 byte)
-constexpr uint8_t CC1101_APPEND_SIZE = 2;
-
 /// Total overhead beyond length field value for buffer validation:
 /// 1 (length byte itself) + 2 (RSSI/LQI appended by CC1101) = 3
-constexpr uint8_t PACKET_TOTAL_OVERHEAD = 3;
+constexpr uint8_t PACKET_TOTAL_OVERHEAD = 1 + CC1101_APPEND_SIZE;
 
 /// Decrypted payload offsets (after msg_decode)
-/// These offsets index into the 8-byte encrypted section (starting at absolute offset 22).
+/// Offsets within the 8-byte payload block after the address list and prefix.
 /// Layout: [crypto_hi, crypto_lo, command, cmd2, 0, 0, state, parity]
 /// Same layout for TX and RX — verified against eleropy, andyboeh, and pfriedrich84.
 namespace payload_offset {
 constexpr size_t CRYPTO_HIGH = 0;   // Crypto code high byte
 constexpr size_t CRYPTO_LOW = 1;    // Crypto code low byte
 constexpr size_t COMMAND = 2;       // Command byte (for 0x6A/0x69 packets)
-constexpr size_t COMMAND2 = 3;      // Secondary command byte
 constexpr size_t STATE = 6;         // State byte (for 0xCA/0xC9 packets, from blinds)
-constexpr size_t PARITY = 7;        // Parity byte
 }  // namespace payload_offset
 
 /// Parameters for building a TX packet.
@@ -444,6 +351,7 @@ struct TxParams {
   uint8_t command{command::CHECK};          ///< Command byte
   uint8_t payload_1{defaults::PAYLOAD_1};   ///< Payload byte at offset 20
   uint8_t payload_2{defaults::PAYLOAD_2};   ///< Payload byte at offset 21
+  bool diagnostic{false};  ///< Mode gate only, never serialized.
 };
 
 /// Write a 24-bit address in big-endian format.
@@ -465,111 +373,7 @@ inline uint16_t calc_crypto_code(uint8_t counter) {
 /// Build a TX packet from command parameters.
 ///
 /// @param params Command parameters
-/// @param out_buf Output buffer (must be at least 30 bytes)
-/// @return Packet length (always TX_MSG_LENGTH + 1 = 30)
+/// Returns 28 bytes for a channel button or 30 bytes for a targeted command.
 size_t build_tx_packet(const TxParams& params, uint8_t* out_buf);
 
-/// Parameters for building a 0x44 button TX packet (PRESS/RELEASE for dimming).
-struct ButtonTxParams {
-  uint8_t counter{1};                              ///< Rolling message counter
-  uint32_t src_addr{0};                            ///< Source address (emulated remote)
-  uint8_t channel{0};                              ///< RF channel
-  uint8_t command{button::RELEASE};                ///< Command byte (UP/DOWN/RELEASE)
-  uint8_t type2{button::TYPE2};                    ///< Secondary type byte (0x10)
-  uint8_t hop{button::HOP};                        ///< Hop count (0x00 for button)
-};
-
-/// Build a 0x44 button TX packet (PRESS/RELEASE).
-///
-/// Button packets differ from targeted (0x6A) packets:
-/// - Length: 27 bytes (vs 29)
-/// - No destination address (broadcasts on channel)
-/// - Fixed prefix 00 03 before the encoded block
-/// - Encrypted section at offset 20 (vs 22)
-///
-/// @param params Button command parameters
-/// @param out_buf Output buffer (must be at least 28 bytes)
-/// @return Packet length (always button::MSG_LENGTH + 1 = 28)
-size_t build_button_packet(const ButtonTxParams& params, uint8_t* out_buf);
-
-/// Maximum number of destinations in a group 0x44 packet.
-/// Derived from CC1101 TX FIFO (64 bytes): TX buffer = 1 (len byte) + 26 (base) + N = 27 + N ≤ 64.
-constexpr uint8_t GROUP_MAX_DESTS = FIFO_LENGTH - 27;  // = 37
-
-/// Parameters for building a 0x44 group button TX packet (multi-dest).
-struct GroupButtonTxParams {
-  uint8_t counter{1};                              ///< Rolling message counter
-  uint32_t src_addr{0};                            ///< Source address (emulated remote)
-  uint8_t command{button::RELEASE};                ///< Command byte (UP/DOWN/STOP/CHECK/RELEASE)
-  uint8_t type2{button::TYPE2};                    ///< Secondary type byte (0x10)
-  uint8_t hop{button::HOP};                        ///< Hop count (0x00 for button)
-  uint8_t num_dests{0};                            ///< Number of destination channels
-  const uint8_t *dest_channels{nullptr};           ///< Pointer to channel array (not owned)
-};
-
-/// Build a 0x44 group button TX packet (multi-dest).
-///
-/// Group packets address N blinds by channel in a single RF transmission.
-/// Layout differs from single-dest button packets:
-/// - Length: 26 + N (variable)
-/// - Channel byte: 0x00 (group marker)
-/// - num_dests = N, followed by N 1-byte channel destinations
-/// - payload_1 (0x00) and payload_2 (0x04) after dest list (shifted by N)
-/// - Encrypted section at 17 + N + 2 (shifted by dest count)
-///
-/// @param params Group command parameters
-/// @param out_buf Output buffer (must be at least FIFO_LENGTH bytes)
-/// @return Packet length including length byte, or 0 if validation fails
-size_t build_group_button_packet(const GroupButtonTxParams& params, uint8_t* out_buf);
-
-// ─── Cover State Mapping ────────────────────────────────────────────────────
-
-/// Cover operation states (matches ESPHome CoverOperation enum)
-enum class CoverOp : uint8_t {
-  IDLE = 0,
-  OPENING = 1,
-  CLOSING = 2,
-};
-
-/// Result of mapping an Elero state byte to cover state.
-struct CoverStateResult {
-  float position;           ///< Cover position (0.0=closed, 1.0=open, -1.0=unchanged)
-  float tilt;               ///< Tilt position (0.0=closed, 1.0=tilted)
-  CoverOp operation;        ///< Cover operation state
-  bool is_warning;          ///< True if state indicates a warning condition
-  const char* warning_msg;  ///< Warning message (nullptr if no warning)
-};
-
-/// Map an Elero state byte to cover position/operation.
-///
-/// This is a pure function that extracts the state mapping logic from
-/// EleroCover::set_rx_state() for unit testing.
-///
-/// @param elero_state State byte from status packet (payload[6])
-/// @return CoverStateResult with position, tilt, and operation
-CoverStateResult map_cover_state(uint8_t elero_state);
-
 }  // namespace esphome::elero::packet
-
-namespace esphome::elero {
-
-/// TX command structure used by CommandSender and the hub's request_tx() API.
-/// Lives outside the packet namespace since it's used directly by CommandSender,
-/// DeviceRegistry, and the hub.
-struct EleroCommand {
-  uint8_t counter;
-  uint32_t dst_addr;   ///< Destination address (blind/light we control)
-  uint32_t src_addr;   ///< Source address (our emulated remote)
-  uint8_t channel;
-  uint8_t type;        ///< Message type (0x6a=command, 0xca=status, etc.)
-  uint8_t type2;       ///< Secondary type byte
-  uint8_t hop;
-  uint8_t payload[10];
-
-  // ── Group TX (0x44 multi-dest) ──
-  uint8_t num_dests{0};                                    ///< 0 = single-dest (default), >1 = group
-  uint8_t dest_channels[packet::GROUP_MAX_DESTS]{};        ///< Channel IDs for group TX
-  bool diagnostic{false};  ///< Explicit probe; never serialized onto the radio.
-};
-
-}  // namespace esphome::elero

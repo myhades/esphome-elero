@@ -1,16 +1,15 @@
 #pragma once
 
 /// @file cc1101_driver.h
-/// @brief CC1101 radio driver — implements RadioDriver for TI CC1101 868 MHz transceiver.
+/// @brief CC1101 radio driver — TI CC1101 868 MHz transceiver.
 ///
-/// Extracted from Elero class. Owns all SPI communication with the CC1101.
+/// Owns all SPI communication with the CC1101.
 /// All methods are called from the RF task (Core 0) only, except init() which
 /// is called once from setup() (Core 1) before the RF task starts.
 
-#include "radio_driver.h"
 #include "cc1101.h"
 #include "cc1101_tx_fsm.h"
-#include "elero_packet.h"
+#include "esphome/core/gpio.h"
 #include "esphome/core/component.h"
 #include "esphome/components/spi/spi.h"
 #include <atomic>
@@ -42,37 +41,44 @@ class SpiTransaction {
 ///
 /// Inherits from spi::SPIDevice for ESPHome SPI bus integration.
 /// All SPI operations are encapsulated here — the Elero hub never touches hardware.
-class CC1101Driver : public RadioDriver,
-                     public spi::SPIDevice<spi::BIT_ORDER_MSB_FIRST, spi::CLOCK_POLARITY_LOW,
+class CC1101Driver : public spi::SPIDevice<spi::BIT_ORDER_MSB_FIRST, spi::CLOCK_POLARITY_LOW,
                                            spi::CLOCK_PHASE_LEADING, spi::DATA_RATE_2MHZ>,
                      public Cc1101TxFsmOwner {
  public:
   CC1101Driver();
 
-  // ── RadioDriver interface ──────────────────────────────────────────────────
+  void set_irq_pin(InternalGPIOPin *pin) { irq_pin_ = pin; }
+  void set_irq_flags(std::atomic<bool> *rx_ready, std::atomic<bool> *tx_done) {
+    rx_ready_ = rx_ready;
+    tx_done_ = tx_done;
+  }
 
-  bool init() override;
-  bool reset() override;
+  /// Current half-duplex mode. RX when idle, TX during transmission.
+  [[nodiscard]] RadioMode mode() const { return mode_.load(std::memory_order_acquire); }
+
+  /// Radio offline until the next successful initialization.
+  [[nodiscard]] bool failed() const { return failed_; }
+
+  bool init();
+  bool reset();
   void prepare_spi(InternalGPIOPin *clk, InternalGPIOPin *si, InternalGPIOPin *so);
 
-  bool load_and_transmit(const uint8_t *pkt_buf, size_t len) override;
-  TxPollResult poll_tx() override;
-  void abort_tx() override;
+  bool load_and_transmit(const uint8_t *pkt_buf, size_t len);
+  TxPollResult poll_tx();
+  void abort_tx();
 
-  bool has_data() override;
-  bool defer_tx(uint32_t now) override;
-  void read_rx_offset(int32_t &hz) override;
-  size_t read_fifo(uint8_t *buf, size_t max_len) override;
+  bool has_data();
+  bool defer_tx(uint32_t now);
+  void read_rx_offset(int32_t &hz);
+  size_t read_fifo(uint8_t *buf, size_t max_len);
 
-  RadioHealth check_health() override;
-  uint32_t next_health_ms(uint32_t now) const override;
-  void recover() override;
+  RadioHealth check_health();
+  uint32_t next_health_ms(uint32_t now) const;
+  void recover();
 
-  void set_frequency_regs(uint8_t f2, uint8_t f1, uint8_t f0) override;
-  void dump_config() override;
-  void log_diagnostics() const override;
-  const char *radio_name() const override { return "cc1101"; }
-  int rx_sensitivity_dbm() const override { return -104; }
+  void set_frequency_regs(uint8_t f2, uint8_t f1, uint8_t f0);
+  void dump_config();
+  void log_diagnostics() const;
 
   // ── Internal TX FSM hooks ──────────────────────────────────────────────────
 
@@ -93,11 +99,17 @@ class CC1101Driver : public RadioDriver,
 
   // ── CC1101-specific diagnostics ────────────────────────────────────────────
 
-  uint32_t overflow_count() const override { return stat_fifo_overflows_.load(std::memory_order_relaxed); }
-  uint32_t watchdog_count() const override { return stat_watchdog_recoveries_.load(std::memory_order_relaxed); }
+  uint32_t overflow_count() const { return stat_fifo_overflows_.load(std::memory_order_relaxed); }
+  uint32_t watchdog_count() const { return stat_watchdog_recoveries_.load(std::memory_order_relaxed); }
   uint32_t recover_count() const { return stat_tx_recover_.load(std::memory_order_relaxed); }
 
  private:
+  InternalGPIOPin *irq_pin_{nullptr};
+  std::atomic<RadioMode> mode_{RadioMode::RX};
+  std::atomic<bool> failed_{false};
+  std::atomic<bool> *rx_ready_{nullptr};  ///< ISR sets when RX packet available
+  std::atomic<bool> *tx_done_{nullptr};   ///< ISR sets when TX transmission complete
+
   friend class SpiTransaction;  // Needs access to enable()/disable()
 
   // ── SPI primitives ─────────────────────────────────────────────────────────

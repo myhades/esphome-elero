@@ -30,11 +30,10 @@ constexpr uint8_t FOCCFG = 0x1E;
 constexpr uint8_t MDMCFG4 = 0x7B;
 constexpr uint8_t MDMCFG3 = 0x83;
 constexpr uint32_t BIT_RATE = (uint64_t(XTAL_HZ) * (256 + MDMCFG3) << (MDMCFG4 & 0x0f)) >> 28;
-constexpr uint8_t MAX_BODY = packet::MAX_PACKET_SIZE;
-static_assert(1 + MAX_BODY + packet::CC1101_APPEND_SIZE <= CC1101_FIFO_LENGTH);
+constexpr uint32_t RADIO_WATCHDOG_INTERVAL = 10000;
 // GDO0 rises after sync. Allow length + body + CRC, rounded up, plus one ms
 // for millis() quantization. A missing falling edge must never starve STOP.
-constexpr uint32_t RX_WAIT_MS = ((1 + MAX_BODY + 2) * 8000U + BIT_RATE - 1) / BIT_RATE + 1;
+constexpr uint32_t RX_WAIT_MS = ((1 + CC1101_MAX_BODY + 2) * 8000U + BIT_RATE - 1) / BIT_RATE + 1;
 }  // namespace
 
 CC1101Driver::CC1101Driver() : tx_fsm_(*this) {}
@@ -49,7 +48,7 @@ SpiTransaction::~SpiTransaction() {
   driver_->disable();
 }
 
-// ─── RadioDriver Interface ────────────────────────────────────────────────
+// ─── Radio initialization ────────────────────────────────────────────────
 
 void CC1101Driver::prepare_spi(InternalGPIOPin *clk, InternalGPIOPin *si, InternalGPIOPin *so) {
   this->so_ = so;
@@ -100,8 +99,8 @@ bool CC1101Driver::init() {
   // Verify CC1101 is responding — known versions: 0x04, 0x14, 0x82 (per RadioLib)
   uint8_t partnum = this->read_status(CC1101_PARTNUM);
   uint8_t version = this->read_status(CC1101_VERSION);
-  if (version == packet::cc1101_status::VERSION_NOT_CONNECTED_LOW ||
-      version == packet::cc1101_status::VERSION_NOT_CONNECTED_HIGH) {
+  if (version == cc1101_status::VERSION_NOT_CONNECTED_LOW ||
+      version == cc1101_status::VERSION_NOT_CONNECTED_HIGH) {
     // Run SPI diagnostics to help users identify wiring issues
     this->diagnose_spi_failure_(partnum, version);
     return false;
@@ -166,8 +165,7 @@ bool CC1101Driver::load_and_transmit(const uint8_t *pkt_buf, size_t len) {
     return false;
   }
 
-  // Preserve the RadioDriver contract: load_and_transmit() performs the
-  // synchronous prepare phase and returns false on immediate hardware failure.
+  // Prepare synchronously so an immediate hardware failure reaches the caller.
   this->tx_fsm_.Poll(now);
   if (this->tx_fsm_.is_idle()) {
     return this->tx_terminal_result_ == Cc1101TxTerminalResult::Success;
@@ -197,7 +195,7 @@ void CC1101Driver::abort_tx() {
 }
 
 bool CC1101Driver::has_data() {
-  if (this->RadioDriver::mode() != RadioMode::RX) return false;
+  if (this->mode() != RadioMode::RX) return false;
   return this->rx_ready_ != nullptr && this->rx_ready_->load(std::memory_order_acquire);
 }
 
@@ -226,7 +224,7 @@ size_t CC1101Driver::read_fifo(uint8_t *buf, size_t max_len) {
   // A second packet can already be in progress when the task services the first IRQ.
   // Never clamp overflow, unstable SPI or the extra prefetch byte to 64.
   if (bytes > CC1101_FIFO_LENGTH + 1 || bytes > max_len || this->gdo_high_()) {
-    this->last_radio_check_ms_ = millis() - packet::timing::RADIO_WATCHDOG_INTERVAL;
+    this->last_radio_check_ms_ = millis() - RADIO_WATCHDOG_INTERVAL;
     return 0;
   }
   if (bytes && !this->read_buf(CC1101_RXFIFO, buf, bytes)) return 0;
@@ -244,7 +242,7 @@ void CC1101Driver::read_rx_offset(int32_t &hz) {
 }
 
 uint32_t CC1101Driver::next_health_ms(uint32_t now) const {
-  const uint32_t interval = this->probing_ ? 50U : packet::timing::RADIO_WATCHDOG_INTERVAL;
+  const uint32_t interval = this->probing_ ? 50U : RADIO_WATCHDOG_INTERVAL;
   const uint32_t elapsed = now - (this->probing_ ? this->probe_ms_ : this->last_radio_check_ms_);
   return elapsed >= interval ? 0U : interval - elapsed;
 }
@@ -254,7 +252,7 @@ RadioHealth CC1101Driver::check_health() {
   if (this->mode() != RadioMode::RX || !this->tx_fsm_.is_idle()) return RadioHealth::OK;
   if (this->probing_ && (!this->gdo_high_() || this->has_data())) {
     this->probing_ = false;
-    this->last_radio_check_ms_ = now - packet::timing::RADIO_WATCHDOG_INTERVAL;
+    this->last_radio_check_ms_ = now - RADIO_WATCHDOG_INTERVAL;
   }
   if (this->next_health_ms(now) != 0) return RadioHealth::OK;
   this->last_radio_check_ms_ = now;
@@ -277,7 +275,7 @@ RadioHealth CC1101Driver::check_health() {
     return RadioHealth::STUCK;
   }
   this->suspect_ = false;
-  if (marc == CC1101_MARCSTATE_RXFIFO_OFLOW || (bytes & packet::cc1101_status::RXBYTES_OVERFLOW_BIT)) {
+  if (marc == CC1101_MARCSTATE_RXFIFO_OFLOW || (bytes & cc1101_status::RXBYTES_OVERFLOW_BIT)) {
     ESP_LOGW(TAG, "RX overflow marc=%02x bytes=%02x GDO0=%d", marc, bytes, high);
     this->stat_fifo_overflows_++;
     this->rx_recovery_pending_ = true;
@@ -357,7 +355,7 @@ bool CC1101Driver::inspect_config_() {
   bool valid = true;
   const uint8_t expected[][2] = {
       {CC1101_IOCFG0, 0x06}, {CC1101_PKTCTRL1, PKTCTRL1}, {CC1101_PKTCTRL0, 0x45},
-      {CC1101_MDMCFG4, MDMCFG4}, {CC1101_MDMCFG3, MDMCFG3}, {CC1101_PKTLEN, MAX_BODY},
+      {CC1101_MDMCFG4, MDMCFG4}, {CC1101_MDMCFG3, MDMCFG3}, {CC1101_PKTLEN, CC1101_MAX_BODY},
       {CC1101_SYNC1, SYNC1}, {CC1101_SYNC0, SYNC0}, {CC1101_MDMCFG2, MDMCFG2}, {CC1101_FOCCFG, FOCCFG},
       {CC1101_MDMCFG1, MDMCFG1}, {CC1101_MCSM0, 0x18}, {CC1101_MCSM1, 0x3f},
       {CC1101_FREQ2, this->freq2_}, {CC1101_FREQ1, this->freq1_}, {CC1101_FREQ0, this->freq0_}};
@@ -459,7 +457,7 @@ bool CC1101Driver::reinitialize_() {
   }
   if (this->rx_ready_) this->rx_ready_->store(false);
   if (this->tx_done_) this->tx_done_->store(false);
-  this->RadioDriver::mode_.store(RadioMode::RX);
+  this->mode_.store(RadioMode::RX);
 #ifdef USE_ESP32
   gpio_intr_enable(pin);
 #endif
@@ -486,7 +484,7 @@ bool CC1101Driver::init_registers() {
       {CC1101_FSCAL0, 0x1F}, {CC1101_TEST2, 0x81},
       {CC1101_TEST1, 0x35}, {CC1101_TEST0, 0x09}, {CC1101_IOCFG0, 0x06},
       {CC1101_PKTCTRL1, PKTCTRL1}, {CC1101_PKTCTRL0, 0x45}, {CC1101_ADDR, 0x00},
-      {CC1101_PKTLEN, MAX_BODY}, {CC1101_SYNC1, SYNC1}, {CC1101_SYNC0, SYNC0},
+      {CC1101_PKTLEN, CC1101_MAX_BODY}, {CC1101_SYNC1, SYNC1}, {CC1101_SYNC0, SYNC0},
   };
   for (const auto &reg : config) {
     if (!this->write_reg(reg[0], reg[1])) return false;
@@ -599,7 +597,7 @@ CC1101Driver::TxDoneCheckResult CC1101Driver::tx_check_done_result_() {
 
   uint32_t elapsed = millis() - this->tx_state_enter_time_;
   if (elapsed > TX_DONE_TIMEOUT_MS) {
-    ESP_LOGE(TAG, "TX timeout in WaitTxDone after %ums", elapsed);
+    ESP_LOGE(TAG, "TX timeout in WaitTxDone after %ums", static_cast<unsigned>(elapsed));
     return TxDoneCheckResult::FailedTimeout;
   }
   return TxDoneCheckResult::Pending;
@@ -617,11 +615,11 @@ Cc1101TxPhaseResult CC1101Driver::tx_return_to_rx_for_fsm() {
   if (marcstate != CC1101_MARCSTATE_RX) {
     if (marcstate_is_transient(marcstate) && elapsed <= RX_READY_TIMEOUT_MS) {
       ESP_LOGD(TAG, "ReturnToRx: waiting for RX MARCSTATE=0x%02x after %ums", marcstate,
-               elapsed);
+               static_cast<unsigned>(elapsed));
       return Cc1101TxPhaseResult::Pending;
     }
     ESP_LOGW(TAG, "ReturnToRx: radio not RX-ready, MARCSTATE=0x%02x after %ums", marcstate,
-             elapsed);
+             static_cast<unsigned>(elapsed));
     return Cc1101TxPhaseResult::Failed;
   }
 
@@ -636,7 +634,7 @@ Cc1101TxPhaseResult CC1101Driver::tx_return_to_rx_for_fsm() {
     }
   }
 
-  this->RadioDriver::mode_.store(RadioMode::RX, std::memory_order_release);
+  this->mode_.store(RadioMode::RX, std::memory_order_release);
   return Cc1101TxPhaseResult::Succeeded;
 }
 
@@ -652,7 +650,7 @@ void CC1101Driver::tx_set_terminal_result_for_fsm(Cc1101TxTerminalResult result)
 }
 
 void CC1101Driver::tx_set_mode_for_fsm(RadioMode mode) {
-  this->RadioDriver::mode_.store(mode, std::memory_order_release);
+  this->mode_.store(mode, std::memory_order_release);
 }
 
 void CC1101Driver::tx_recover_for_fsm() {
@@ -684,7 +682,7 @@ bool CC1101Driver::flush_and_rx(bool flush_tx) {
 
   // 4. Switch software routing back to RX before re-enabling hardware RX.
   // This avoids misrouting a fast post-recovery packet to tx_done_.
-  this->RadioDriver::mode_.store(RadioMode::RX, std::memory_order_release);
+  this->mode_.store(RadioMode::RX, std::memory_order_release);
   return this->write_cmd(CC1101_SRX) && this->wait_rx() && rx_flushed && tx_flushed && remaining == 0;
 }
 
@@ -700,7 +698,7 @@ bool CC1101Driver::write_reg(uint8_t addr, uint8_t data) {
   }  // CS released here
   delay_microseconds_safe(15);
 
-  if ((status & packet::cc1101_status::SPI_STATE_MASK) == packet::cc1101_status::SPI_STATE_RXFIFO_OVERFLOW) {
+  if ((status & cc1101_status::SPI_STATE_MASK) == cc1101_status::SPI_STATE_RXFIFO_OVERFLOW) {
     ESP_LOGW(TAG, "SPI write_reg 0x%02x: RXFIFO overflow (status=0x%02x)", addr, status);
     return false;
   }
@@ -717,7 +715,7 @@ bool CC1101Driver::write_burst(uint8_t addr, uint8_t *data, uint8_t len) {
   }  // CS released here
   delay_microseconds_safe(15);
 
-  if ((status & packet::cc1101_status::SPI_STATE_MASK) == packet::cc1101_status::SPI_STATE_RXFIFO_OVERFLOW) {
+  if ((status & cc1101_status::SPI_STATE_MASK) == cc1101_status::SPI_STATE_RXFIFO_OVERFLOW) {
     ESP_LOGW(TAG, "SPI write_burst 0x%02x (%d bytes): RXFIFO overflow (status=0x%02x)", addr, len, status);
     return false;
   }
@@ -733,7 +731,7 @@ bool CC1101Driver::write_cmd(uint8_t cmd) {
   }  // CS released here
   delay_microseconds_safe(15);
 
-  if ((status & packet::cc1101_status::SPI_STATE_MASK) == packet::cc1101_status::SPI_STATE_RXFIFO_OVERFLOW) {
+  if ((status & cc1101_status::SPI_STATE_MASK) == cc1101_status::SPI_STATE_RXFIFO_OVERFLOW) {
     ESP_LOGW(TAG, "SPI write_cmd 0x%02x: RXFIFO overflow (status=0x%02x)", cmd, status);
     return false;
   }
@@ -776,7 +774,7 @@ uint8_t CC1101Driver::read_reg(uint8_t addr, bool *ok) {
   }  // CS released here
   delay_microseconds_safe(15);
 
-  if ((status & packet::cc1101_status::SPI_STATE_MASK) == packet::cc1101_status::SPI_STATE_RXFIFO_OVERFLOW) {
+  if ((status & cc1101_status::SPI_STATE_MASK) == cc1101_status::SPI_STATE_RXFIFO_OVERFLOW) {
     ESP_LOGW(TAG, "SPI read_reg 0x%02x: RXFIFO overflow (status=0x%02x)", addr, status);
     if (ok != nullptr) {
       *ok = false;

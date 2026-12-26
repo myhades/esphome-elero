@@ -28,7 +28,7 @@ constexpr float NO_TARGET = -1.0f;        ///< No intermediate target position
 // ═══════════════════════════════════════════════════════════════════════════════
 
 struct Idle {
-    float position{0.5f};  ///< Internal estimate; validity lives on CoverDevice
+    float position{0.5f};  ///< Internal estimate; validity lives in Context
     bool suppress_moving{false};
     bool estimated_endpoint{false};
 };
@@ -101,7 +101,7 @@ Operation operation(const State &state);
 /// @return New state (may be unchanged)
 State on_rf_status(const State &state, uint8_t state_byte, uint32_t now, const Context &ctx);
 
-/// Process a user command (from HA, web UI, MQTT, Matter, etc.).
+/// Process a local or observed travel command.
 /// @param state Current state
 /// @param cmd_byte The Elero command byte (packet::command::*)
 /// @param now Current millis()

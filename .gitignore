@@ -1,41 +1,18 @@
-__pycache__/
-*.pyc
-.venv/
-
-# ESPHome build cache
-.esphome/
-
-# Override global .claude ignore for skills (shareable reference docs)
-!.claude/
-.claude/*
-!.claude/skills/
-build/
-node_modules/
-.pnpm-store/
-.idea/
-
-# Dev config (contains credentials)
+# Local configuration and credentials
 config.dev.yaml
 config.dev.local.json
-configs/secrets.yaml
+secrets.yaml
 
-# Logs
-*.log
-
-# Clangd cache
+# Tooling and build outputs
+.venv/
+__pycache__/
+.pytest_cache/
+.ruff_cache/
+.esphome/
+build/
 .cache/
-
-# Frontend build output (rebuilt by pnpm build)
-components/elero_web/frontend/app/dist/
-
-# Mongoose (downloaded at build time by elero_web component)
-components/elero_web/mongoose.c
-components/elero_web/mongoose.h
-
-# Frontend build artifact (downloaded from GitHub release at build time)
-components/elero_web/elero_web_ui.h
-
-components/elero_web/elero_web_ui.manifest.json
-
-components/elero_web/frontend/app/test-results/
-components/elero_web/frontend/app/playwright-report/
+.idea/
+.vscode/
+.DS_Store
+*.pyc
+*.log

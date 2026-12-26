@@ -1,4 +1,6 @@
 #include "command_sender.h"
+#include "elero_profile.h"
+#include "cover/cover_sm.h"
 #include <cassert>
 #include <cstring>
 
@@ -24,10 +26,10 @@ constexpr uint8_t GROUP[] = {
     0x4b,0xdb,0xd0,0x30,0xc7,0x87,0x4d,0x8d, 0x19,0xff};
 
 struct Hub {
-  EleroCommand last{};
+  packet::TxParams last{};
   unsigned calls{};
   uint8_t frames{};
-  bool request_tx(TxClient *, const EleroCommand &cmd, uint8_t count) {
+  bool request_tx(CommandSender *, const packet::TxParams &cmd, uint8_t count) {
     ++calls;
     frames = count;
     last = cmd;
@@ -62,11 +64,64 @@ void test_group_stop() {
   assert(!targets(reply, 0x010203) && !targets(GROUP, 0x110203));
   assert(targets(retry, 0x070809) && !targets(retry, status.src_addr));
   assert(targets(relay, 0x070809) && !targets(relay, status.src_addr));
+
+  RfProfile profile{};
+  profile.remote_address = 0x010203;
+  profile.status_address = status.src_addr;
+  profile.command_address = 0x070809;
+  profile.channel = 17;
+  profile.stop = {0x10, 0x44, 0x10, 0};
+  auto observe = [&](const auto &raw) {
+    const auto parsed = parse_packet(raw, sizeof raw);
+    assert(parsed.valid);
+    RfPacketInfo rx{};
+    rx.src = parsed.src_addr;
+    rx.type = parsed.type;
+    rx.channel = parsed.channel;
+    rx.command = parsed.command;
+    rx.dests_len = parsed.dests_len;
+    memcpy(rx.raw, raw, sizeof raw);
+    return profile.observed_command(rx);
+  };
+  assert(observe(direct) == command::STOP);
+  assert(observe(retry) == command::INVALID && observe(relay) == command::INVALID);
+  assert(observe(reply) == command::INVALID);
+  ++profile.channel;
+  assert(observe(direct) == command::INVALID);
+  --profile.channel;
+  ++profile.remote_address;
+  assert(observe(direct) == command::INVALID);
+}
+
+void test_travel() {
+  using namespace cover_sm;
+  Context timing{};
+  timing.open_duration_ms = 55000;
+  timing.close_duration_ms = 52000;
+  timing.endpoint_margin_ms = 2000;
+  constexpr uint32_t start = 0xffffffe0u;
+  auto travel = on_command(Idle{}, command::UP, start, timing);
+  assert(is_moving(on_tick(travel, start + 56999, timing)));
+  auto endpoint = on_tick(travel, start + 57000, timing);
+  assert(std::get<Idle>(endpoint).estimated_endpoint);
+  assert(position(endpoint, start + 57000, timing) == POSITION_OPEN);
+  timing.position_known = true;
+  auto down = on_command(endpoint, command::DOWN, start, timing);
+  auto stopped = on_command(down, command::STOP, start + 13000, timing);
+  assert(std::holds_alternative<Stopping>(stopped));
+  assert(position(stopped, start + 13500, timing) == 0.75f);
+  assert(!is_moving(on_rf_status(stopped, state::MOVING_DOWN, start + 14000, timing)));
+  auto confirmed = on_rf_status(down, state::BOTTOM, start + 15000, timing);
+  assert(!std::get<Idle>(confirmed).estimated_endpoint);
+  assert(position(confirmed, start + 15000, timing) == POSITION_CLOSED);
 }
 
 void test_interruptions() {
-  MockTimeProvider clock;
-  set_time_provider(&clock);
+  auto &now = esphome::now_ms;
+  packet::TxParams up{}, stop{}, down{};
+  up.command = 0x21;
+  down.command = 0x41;
+  stop.command = command::STOP;
   for (uint32_t start : {1000u, 0x80000010u, 0xfffffffcu}) {
     button::Burst burst{3, start, 0};
     assert(!burst.wait_ms(start));
@@ -81,27 +136,26 @@ void test_interruptions() {
     assert(!burst.remaining);
 
     for (int completed = -1; completed <= 3; ++completed) {
-      clock.current_time = start;
-      CommandSender sender;
+      now = start;
+      CommandSender sender(255);
       Hub hub;
-      sender.command().counter = 255;
-      assert(sender.enqueue(0x21));
+      assert(sender.enqueue_encoded(up, 3));
       const auto prior = sender.generation();
       if (completed >= 0) {
-        sender.process_queue(clock.millis(), &hub, "test");
+        sender.process_queue(now, &hub, "test");
         assert(hub.calls == 1 && hub.frames == 3 && hub.last.counter == 255);
       }
       for (int i = 0; i < completed; ++i) {
         sender.complete_if_current(prior, true);
-        clock.advance(38);
-        sender.process_queue(clock.millis(), &hub, "test");
+        now += 38;
+        sender.process_queue(now, &hub, "test");
         assert(hub.calls == 1);
       }
       sender.clear_queue();
       sender.clear_queue();
-      assert(sender.enqueue(command::STOP));
-      sender.process_queue(clock.millis(), &hub, "test");
-      assert(hub.last.payload[4] == command::STOP && hub.last.counter == (completed >= 0 ? 1 : 255));
+      assert(sender.enqueue_encoded(stop, 3));
+      sender.process_queue(now, &hub, "test");
+      assert(hub.last.command == command::STOP && hub.last.counter == (completed >= 0 ? 1 : 255));
       if (completed >= 0 && completed < 3) {
         assert(sender.generation() != prior);
         sender.complete_if_current(prior, true);
@@ -118,31 +172,31 @@ void test_interruptions() {
   for (bool timeout : {true, false}) {
     CommandSender sender;
     Hub hub;
-    assert(!sender.enqueue(0x41, 0) && !sender.enqueue(0x41, 4));
-    assert(sender.enqueue(0x41));
-    sender.process_queue(clock.millis(), &hub, "test");
+    assert(!sender.enqueue_encoded(down, 0) && !sender.enqueue_encoded(down, 4));
+    assert(sender.enqueue_encoded(down, 3));
+    sender.process_queue(now, &hub, "test");
     sender.on_tx_complete(true);
     if (timeout) {
       const auto old = sender.generation();
-      clock.advance(CommandSender::TX_PENDING_TIMEOUT_MS + 1);
-      sender.process_queue(clock.millis(), &hub, "test");
+      now += CommandSender::TX_PENDING_TIMEOUT_MS + 1;
+      sender.process_queue(now, &hub, "test");
       assert(sender.generation() != old);
     } else {
       sender.on_tx_complete(false);
     }
-    clock.advance(50);
-    sender.process_queue(clock.millis(), &hub, "test");
+    now += 50;
+    sender.process_queue(now, &hub, "test");
     assert(hub.calls == 2 && hub.frames == 2 && hub.last.counter == 1);
   }
   button::Burst failed{3, 0, 0};
   failed.finish_frame(false, 5);
   assert(!failed.remaining);
-  set_time_provider(nullptr);
 }
 }  // namespace
 
 void test_frames() {
   test_group_stop();
+  test_travel();
   test_interruptions();
   auto stop = parse_packet(STOP, sizeof STOP);
   assert(stop.valid && stop.command == command::STOP && stop.counter == 228 && stop.prefix[1] == 1);
@@ -164,13 +218,27 @@ void test_frames() {
   auto group = parse_packet(GROUP, sizeof GROUP);
   assert(group.valid && group.dests_len == 4 && group.prefix[1] == 3 && group.dst_addr == 17);
   static_assert(sizeof(stop.payload) == 8);
-  uint8_t buf[FIFO_LENGTH]{};
-  assert(build_tx_packet({2, 0x040506, 0x010203, 17}, buf) == sizeof CHECK);
+  uint8_t buf[CC1101_FIFO_LENGTH]{};
+  RfProfile profile{};
+  profile.status_address = 0x040506;
+  profile.command_address = 0x070809;
+  profile.remote_address = 0x010203;
+  profile.channel = 17;
+  profile.up = {0x21, 0x44, 0x10, 0};
+  profile.stop = {0x10, 0x44, 0x10, 0};
+  profile.check = {0, 0x6a, 0, 10, 0, 4, true};
+  auto check = profile.encode(profile.check);
+  check.counter = 2;
+  assert(build_tx_packet(check, buf) == sizeof CHECK);
   assert(!memcmp(buf, CHECK, sizeof CHECK));
-  assert(build_button_packet({4, 0x010203, 17, 0x21}, buf) == sizeof UP);
+  auto button_frame = profile.encode(profile.up);
+  assert(button_frame.dst_addr == profile.command_address);
+  button_frame.counter = 4;
+  assert(build_tx_packet(button_frame, buf) == sizeof UP);
   assert(!memcmp(buf, UP, sizeof UP));
   for (uint8_t cmd : {0x21, 0x41, 0x10}) {
-    auto n = build_button_packet({4, 0x010203, 17, cmd}, buf);
+    button_frame.command = cmd;
+    auto n = build_tx_packet(button_frame, buf);
     buf[n + 1] = 0x80;
     auto r = parse_packet(buf, n + 2);
     assert(r.valid && r.command == cmd && r.prefix[1] == 3 && r.dst_addr == 17);
@@ -186,8 +254,4 @@ void test_frames() {
   buf[16] = 1;
   buf[2] = 0x71;
   assert(!parse_packet(buf, sizeof STATUS).valid);
-  GroupButtonTxParams params;
-  params.dest_channels = GROUP;
-  params.num_dests = 255;
-  assert(!build_group_button_packet(params, buf));
 }

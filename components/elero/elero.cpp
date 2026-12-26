@@ -1,12 +1,11 @@
 #include "elero.h"
-#include "elero_protocol.h"
 #include "elero_packet.h"
-#include "elero_strings.h"
-#include "device.h"
-#include "device_registry.h"
+#ifdef USE_ELERO_COVER
+#include "cover/yaml_cover.h"
+#endif
 #include "esphome/core/log.h"
 #include "esphome/core/hal.h"
-#include "esphome/core/alloc_helpers.h"
+#include "esphome/core/alloc_helpers.h"  // format_hex_pretty
 #include "esphome/core/helpers.h"
 #include <cstring>
 #include <algorithm>
@@ -27,8 +26,11 @@ namespace elero {
 static const char *const TAG = "elero";
 static const char *const TAG_RF = "elero.rf";
 
-// String conversion functions (elero_state_to_string, elero_command_to_string,
-// elero_action_to_command) are defined in elero_strings.cpp for testability.
+void Elero::cancel_pending_() {
+#ifdef USE_ELERO_COVER
+  for (auto *cover : covers_) cover->cancel_pending();
+#endif
+}
 
 void Elero::loop() {
 #ifdef USE_ESP32
@@ -44,10 +46,8 @@ void Elero::loop() {
       this->stat_tx_fail_++;
     }
     ESP_LOGD(TAG_RF, "TX_RESULT t=%lu radio_success=%u raw=%s",
-             static_cast<unsigned long>(result.packet.timestamp_ms), result.success,
-             format_hex_pretty(result.packet.raw, result.packet.raw_len).c_str());
-    if (this->registry_ != nullptr)
-      this->registry_->on_rf_packet(result.packet, result.packet.timestamp_ms);
+             static_cast<unsigned long>(result.timestamp_ms), result.success,
+             format_hex_pretty(result.raw, result.raw_len).c_str());
     if (result.client != nullptr) {
       result.client->complete_if_current(result.generation, result.success);
     }
@@ -64,23 +64,19 @@ void Elero::loop() {
     this->log_diagnostics();
   }
 
-  uint32_t now = millis();
-
   if (this->driver_->failed()) {
     if (!this->status_has_error()) {
       this->status_set_error();
-      if (this->registry_) this->registry_->cancel_pending_for_diagnostics();
+      this->cancel_pending_();
     }
   } else if (this->status_has_error()) {
     this->status_clear_error();
   }
 
-  // 3. Registry loop (state machines, command queues, adapter loops)
-  if (this->registry_ != nullptr) {
-    this->registry_->loop(now);
-  }
-
-  // 4. Publish RF stats sensors (throttled to every 30s)
+#ifdef USE_ELERO_COVER
+  const uint32_t now = millis();
+  for (auto *cover : covers_) cover->tick(now);
+#endif
   this->publish_stats_();
 #endif
 }
@@ -156,7 +152,7 @@ void Elero::decode_fifo_packets_(size_t fifo_count, int32_t offset_hz) {
 
 // ─── ISR: route IRQ to correct flag based on radio mode ─────────────────────
 void IRAM_ATTR Elero::interrupt(Elero *arg) {
-  // GDO0/DIO1 fires for both RX (packet received) and TX (transmission complete).
+  // GDO0 fires for both RX (packet received) and TX (transmission complete).
   // Route to the correct flag based on current half-duplex mode.
   const bool tx = arg->driver_ && arg->driver_->mode() == RadioMode::TX;
   if (arg->capture_sync_.load(std::memory_order_relaxed) && arg->irq_isr_pin_.digital_read()) {
@@ -186,9 +182,7 @@ void Elero::dump_config() {
   if (this->driver_) {
     this->driver_->dump_config();
   }
-  if (this->registry_) {
-    ESP_LOGCONFIG(TAG, "  Registered devices: %d", this->registry_->count_active());
-  }
+  ESP_LOGCONFIG(TAG, "  Covers: %u", static_cast<unsigned>(covers_.size()));
 }
 
 void Elero::setup() {
@@ -213,34 +207,12 @@ void Elero::setup() {
   // Setup IRQ pin and attach interrupt
   this->irq_pin_->setup();
   this->irq_isr_pin_ = this->irq_pin_->to_isr();
-  auto edge = this->driver_->irq_rising_edge() ? gpio::INTERRUPT_RISING_EDGE
-                                                : gpio::INTERRUPT_FALLING_EDGE;
-  this->irq_pin_->attach_interrupt(Elero::interrupt, this, edge);
+  this->irq_pin_->attach_interrupt(Elero::interrupt, this, gpio::INTERRUPT_FALLING_EDGE);
 
-  // Clear any IRQs that fired during init() before the ISR was attached.
-  // For SX1262: DIO1 goes HIGH on preamble detection during init → rising edge missed.
+  // Discard any flags raised before the receiver was ready.
   this->rx_ready_.store(false, std::memory_order_release);
   this->tx_done_.store(false, std::memory_order_release);
   this->driver_->recover();  // Clears hardware IRQ flags + re-enters RX
-
-  // New architecture: device registry lifecycle
-  if (this->registry_ != nullptr) {
-    // Load NVS-persisted state (devices + hub-level config) BEFORE adapters
-    // run setup(), so MqttAdapter sees the effective hub display name when
-    // it builds the gateway device block.
-    if (this->registry_->is_nvs_enabled()) {
-      this->registry_->init_preferences();
-    }
-
-    // Setup all output adapters (MQTT, etc.)
-    this->registry_->setup_adapters();
-
-    // Restore NVS-persisted devices (MQTT/NVS modes) — emits on_device_added
-    // notifications which the adapters are now ready to receive.
-    if (this->registry_->is_nvs_enabled()) {
-      this->registry_->restore_all();
-    }
-  }
 
 #ifdef USE_ESP32
   // ─── Create FreeRTOS queues and spawn RF task on Core 0 ────────────────────
@@ -297,7 +269,9 @@ void Elero::rf_task_func_(void *arg) {
     self->stat_tx_completed_.fetch_add(1, std::memory_order_relaxed);
     TxResult result{req.client, success};
     result.generation = req.generation;
-    result.packet = tx_diagnostic(req.cmd, self->msg_tx_, self->msg_tx_[0] + 1, success, done);
+    result.timestamp_ms = done;
+    result.raw_len = std::min<size_t>(sizeof(result.raw), self->msg_tx_[0] + 1U);
+    memcpy(result.raw, self->msg_tx_, result.raw_len);
     if (xQueueSend(self->tx_done_queue_handle_, &result, 0) != pdPASS)
       ESP_LOGE(TAG_RF, "tx_done_queue full, dropping TX completion");
   };
@@ -360,7 +334,7 @@ void Elero::rf_task_func_(void *arg) {
           self->freq0_.store(req.freq.f0);
           self->driver_->set_frequency_regs(req.freq.f2, req.freq.f1, req.freq.f0);
         } else {
-          self->build_tx_packet_(req.cmd);
+          packet::build_tx_packet(req.cmd, self->msg_tx_);
           self->stat_tx_attempts_.fetch_add(1, std::memory_order_relaxed);
           offset_hz = INT32_MIN;
           burst.started_ms = millis();
@@ -372,8 +346,6 @@ void Elero::rf_task_func_(void *arg) {
 
     if (tx_in_progress) {
       const auto result = self->driver_->poll_tx();
-      if (result == TxPollResult::FAILED)
-        self->stat_tx_recover_.fetch_add(1, std::memory_order_relaxed);
       if (result != TxPollResult::PENDING) finish_frame(result == TxPollResult::SUCCESS);
     }
 
@@ -397,7 +369,7 @@ void Elero::rf_task_func_(void *arg) {
         uxQueueMessagesWaiting(self->tx_queue_handle_) == 0) {
       // Only CC1101 diagnostic windows need sync interrupts. Normal control
       // retains the original falling-edge-only IRQ and no extra SPI reads.
-      const bool capture = (epoch & 3U) != 0 && !self->driver_->irq_rising_edge();
+      const bool capture = (epoch & 3U) != 0;
       if (capture != self->capture_sync_.load()) {
         const auto pin = static_cast<gpio_num_t>(self->irq_pin_->get_pin());
         const auto end = self->irq_pin_->is_inverted() ? GPIO_INTR_POSEDGE : GPIO_INTR_NEGEDGE;
@@ -490,49 +462,12 @@ void Elero::reinit_frequency(uint8_t freq2, uint8_t freq1, uint8_t freq0) {
 #endif
 }
 
-void Elero::build_tx_packet_(const EleroCommand &cmd) {
-  if (cmd.type == packet::msg_type::BUTTON && cmd.num_dests > 1) {
-    // Group 0x44: multi-dest button packet
-    packet::GroupButtonTxParams params;
-    params.counter = cmd.counter;
-    params.src_addr = cmd.src_addr;
-    params.command = cmd.payload[4];
-    params.type2 = cmd.type2;
-    params.hop = cmd.hop;
-    params.num_dests = cmd.num_dests;
-    params.dest_channels = cmd.dest_channels;
-    packet::build_group_button_packet(params, this->msg_tx_);
-  } else if (cmd.type == packet::msg_type::BUTTON) {
-    packet::ButtonTxParams params;
-    params.counter = cmd.counter;
-    params.src_addr = cmd.src_addr;
-    params.channel = cmd.channel;
-    params.command = cmd.payload[4];
-    params.type2 = cmd.type2;
-    params.hop = cmd.hop;
-    packet::build_button_packet(params, this->msg_tx_);
-  } else {
-    packet::TxParams params;
-    params.counter = cmd.counter;
-    params.dst_addr = cmd.dst_addr;
-    params.src_addr = cmd.src_addr;
-    params.channel = cmd.channel;
-    params.type = cmd.type;
-    params.type2 = cmd.type2;
-    params.hop = cmd.hop;
-    params.command = cmd.payload[4];
-    params.payload_1 = cmd.payload[0];
-    params.payload_2 = cmd.payload[1];
-    packet::build_tx_packet(params, this->msg_tx_);
-  }
-}
-
-bool Elero::request_tx(TxClient *client, const EleroCommand &cmd, uint8_t packets) {
+bool Elero::request_tx(CommandSender *client, const packet::TxParams &cmd, uint8_t packets) {
 #ifdef USE_ESP32
   if (!this->diagnostic_tx_allowed(cmd.diagnostic)) return false;
-  if (!packets || packets > packet::button::PACKETS || cmd.num_dests > packet::GROUP_MAX_DESTS) return false;
+  if (!packets || packets > packet::button::PACKETS) return false;
   ESP_LOGD(TAG_RF, "TX_REQUEST src=0x%06lx ch=%u cmd=0x%02x type=0x%02x cnt=%u",
-           static_cast<unsigned long>(cmd.src_addr), cmd.channel, cmd.payload[4], cmd.type, cmd.counter);
+           static_cast<unsigned long>(cmd.src_addr), cmd.channel, cmd.command, cmd.type, cmd.counter);
 
   // Post to RF task queue (non-blocking, no SPI)
   RfTaskRequest req{};
@@ -579,10 +514,6 @@ optional<RfPacketInfo> Elero::decode_packet(const uint8_t *buf, size_t buf_len) 
   pkt.lqi = r.lqi;
   pkt.crc_ok = (r.crc_ok != 0);
   pkt.hop = r.hop;
-#ifdef USE_ESP32
-  pkt.decoded_at_us = esp_timer_get_time();
-#endif
-  memcpy(pkt.payload, r.payload, sizeof(pkt.payload));
 
   // Preserve raw bytes for RF diagnostics
   size_t raw_total = static_cast<size_t>(r.length) + PACKET_TOTAL_OVERHEAD;
@@ -592,15 +523,12 @@ optional<RfPacketInfo> Elero::decode_packet(const uint8_t *buf, size_t buf_len) 
   return pkt;
 }
 
-// ─── dispatch_packet: slow path — logging, registry, sensors ─────────────────
+// ─── dispatch_packet: slow path — logging and cover updates ─────────────────
 void Elero::dispatch_packet(const RfPacketInfo &pkt) {
   using namespace packet;
-#ifdef USE_ESP32
-  const int64_t dispatch_start_us = esp_timer_get_time();
-#endif
 
   ESP_LOGD(TAG_RF, "RX src=0x%06x dst=0x%06x type=0x%02x cmd=0x%02x state=0x%02x cnt=%u",
-           pkt.src, pkt.dst, pkt.type, pkt.command, pkt.state, pkt.cnt);
+           static_cast<unsigned>(pkt.src), static_cast<unsigned>(pkt.dst), pkt.type, pkt.command, pkt.state, pkt.cnt);
 
   ESP_LOGV(TAG_RF, "RX_META t=%lu ch=%u type2=0x%02x hop=0x%02x rssi=%.1f crc=%u raw=%s",
            static_cast<unsigned long>(pkt.timestamp_ms), pkt.channel, pkt.type2, pkt.hop,
@@ -615,54 +543,18 @@ void Elero::dispatch_packet(const RfPacketInfo &pkt) {
            static_cast<unsigned long>(pkt.timestamp_ms),
            static_cast<unsigned long>(extract_addr(pkt.raw + pkt_offset::BWD_ADDR)),
            static_cast<unsigned long>(extract_addr(pkt.raw + pkt_offset::FWD_ADDR)),
-           pkt.raw[pkt_offset::NUM_DESTS], destination_width(pkt.type),
+           pkt.raw[pkt_offset::NUM_DESTS], static_cast<unsigned>(destination_width(pkt.type)),
            format_hex_pretty(pkt.raw + pkt_offset::FIRST_DEST,
                              pkt.dests_len).c_str());
 
-  // Dispatch through unified device registry (state machines, adapters, observers)
-  if (this->registry_ != nullptr) {
-    this->registry_->on_rf_packet(pkt, pkt.timestamp_ms);
-  }
+#ifdef USE_ELERO_COVER
+  for (auto *cover : covers_) cover->on_packet(pkt);
+#endif
 
 #ifdef USE_ESP32
-  int64_t dispatch_us = esp_timer_get_time() - dispatch_start_us;
-  int64_t queue_transit_us = (pkt.decoded_at_us > 0) ? (dispatch_start_us - pkt.decoded_at_us) : 0;
-
   // Update stats counters (Core 1 only)
   this->stat_rx_packets_++;
   this->stat_last_rx_ms_ = pkt.timestamp_ms;
-  this->stat_dispatch_latency_us_ = static_cast<float>(dispatch_us);
-  this->stat_queue_transit_us_ = static_cast<float>(queue_transit_us);
-#endif
-}
-
-
-bool Elero::send_raw_command(uint32_t dst_addr, uint32_t src_addr, uint8_t channel, uint8_t command,
-                              uint8_t payload_1, uint8_t payload_2, uint8_t type, uint8_t type2, uint8_t hop) {
-#ifdef USE_ESP32
-  static uint8_t raw_msg_cnt = 1;
-
-  EleroCommand cmd{};
-  cmd.counter = raw_msg_cnt;
-  cmd.dst_addr = dst_addr;
-  cmd.src_addr = src_addr;
-  cmd.channel = channel;
-  cmd.type = type;
-  cmd.type2 = type2;
-  cmd.hop = hop;
-  cmd.payload[0] = payload_1;
-  cmd.payload[1] = payload_2;
-  cmd.payload[4] = command;
-
-  // All raw requests go through the same isolation gate.
-  cmd.diagnostic = true;
-  if (this->request_tx(nullptr, cmd)) {
-    raw_msg_cnt = packet::next_counter(raw_msg_cnt);
-    return true;
-  }
-  return false;
-#else
-  return false;
 #endif
 }
 
@@ -691,7 +583,7 @@ bool Elero::set_diagnostic_mode(int mode) {
 #ifdef USE_ESP32
   if (this->rf_task_handle_) xTaskNotifyGive(this->rf_task_handle_);
 #endif
-  if (this->registry_ != nullptr) this->registry_->cancel_pending_for_diagnostics();
+  this->cancel_pending_();
   ESP_LOGI(TAG_RF, "DIAG_REQUEST t=%lu mode=%d epoch=%lu; waiting for in-flight TX",
            static_cast<unsigned long>(millis()), mode, static_cast<unsigned long>(epoch >> 2));
   return true;
@@ -741,20 +633,10 @@ void Elero::publish_stats_() {
     this->stats_tx_success_->publish_state(this->stat_tx_success_);
   if (this->stats_tx_fail_)
     this->stats_tx_fail_->publish_state(this->stat_tx_fail_);
-  if (this->stats_tx_recover_)
-    this->stats_tx_recover_->publish_state(this->stat_tx_recover_.load(std::memory_order_relaxed));
   if (this->stats_rx_packets_)
     this->stats_rx_packets_->publish_state(this->stat_rx_packets_);
   if (this->stats_rx_drops_)
     this->stats_rx_drops_->publish_state(this->stat_rx_drops_.load(std::memory_order_relaxed));
-  if (this->stats_fifo_overflows_)
-    this->stats_fifo_overflows_->publish_state(this->diagnostic_fifo_overflows());
-  if (this->stats_watchdog_)
-    this->stats_watchdog_->publish_state(this->diagnostic_watchdog_recoveries());
-  if (this->stats_dispatch_latency_)
-    this->stats_dispatch_latency_->publish_state(this->stat_dispatch_latency_us_);
-  if (this->stats_queue_transit_)
-    this->stats_queue_transit_->publish_state(this->stat_queue_transit_us_);
   if (this->stats_last_rx_age_)
     this->stats_last_rx_age_->publish_state(this->stat_last_rx_ms_ > 0 ? static_cast<float>(now - this->stat_last_rx_ms_) : -1.0f);
 #endif

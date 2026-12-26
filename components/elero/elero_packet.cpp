@@ -6,7 +6,7 @@
 
 namespace esphome::elero::packet {
 
-ParseResult parse_packet(const uint8_t* raw, size_t raw_len) {
+ParseResult parse_packet(const uint8_t *raw, size_t raw_len) {
   ParseResult r;
 
   // Basic sanity checks
@@ -18,7 +18,7 @@ ParseResult parse_packet(const uint8_t* raw, size_t raw_len) {
   r.length = raw[pkt_offset::LENGTH];
 
   // Check packet length against maximum
-  if (r.length > MAX_PACKET_SIZE) {
+  if (r.length > CC1101_MAX_BODY) {
     r.reject_reason = "too_long";
     return r;
   }
@@ -89,234 +89,39 @@ ParseResult parse_packet(const uint8_t* raw, size_t raw_len) {
   return r;
 }
 
-size_t build_tx_packet(const TxParams& params, uint8_t* out_buf) {
-  // Clear buffer
-  memset(out_buf, 0, TX_MSG_LENGTH + 1);
-
-  // Header fields
-  out_buf[tx_offset::LENGTH] = TX_MSG_LENGTH;
-  out_buf[tx_offset::COUNTER] = params.counter;
-  out_buf[tx_offset::TYPE] = params.type;
-  out_buf[tx_offset::TYPE2] = params.type2;
-  out_buf[tx_offset::HOP] = params.hop;
-  out_buf[tx_offset::SYS] = TX_SYS_ADDR;
-  out_buf[tx_offset::CHANNEL] = params.channel;
-
-  // Addresses (all same for direct command)
-  write_addr(&out_buf[tx_offset::SRC_ADDR], params.src_addr);
-  write_addr(&out_buf[tx_offset::BWD_ADDR], params.src_addr);
-  write_addr(&out_buf[tx_offset::FWD_ADDR], params.src_addr);
-
-  // Destination
-  out_buf[tx_offset::NUM_DESTS] = TX_DEST_COUNT;
-  write_addr(&out_buf[tx_offset::DST_ADDR], params.dst_addr);
-
-  // Payload setup (bytes 20-21 are payload_1/2, bytes 22-29 get encrypted)
-  out_buf[tx_offset::PAYLOAD] = params.payload_1;
-  out_buf[tx_offset::PAYLOAD + 1] = params.payload_2;
-
-  // Build encrypted section at offset 22 using payload_offset layout:
-  // [crypto_hi, crypto_lo, command, cmd2, 0, 0, state, parity]
-  uint8_t *enc = &out_buf[tx_offset::CRYPTO_CODE];
-  uint16_t code = calc_crypto_code(params.counter);
-  enc[payload_offset::CRYPTO_HIGH] = (code >> 8) & 0xFF;
-  enc[payload_offset::CRYPTO_LOW] = code & 0xFF;
-  enc[payload_offset::COMMAND] = params.command;
-  enc[payload_offset::COMMAND2] = 0;   // secondary command (unused)
-  enc[4] = 0;                          // padding
-  enc[5] = 0;                          // padding
-  enc[payload_offset::STATE] = 0;      // state (unused for TX)
-  enc[payload_offset::PARITY] = 0;     // parity (set by msg_encode)
-
-  // Encrypt the 8-byte section in-place
-  protocol::msg_encode(enc);
-
-  return TX_MSG_LENGTH + 1;
-}
-
-size_t build_button_packet(const ButtonTxParams& params, uint8_t* out_buf) {
-  // Clear buffer
-  memset(out_buf, 0, button::MSG_LENGTH + 1);
-
-  // Header fields
-  out_buf[pkt_offset::LENGTH] = button::MSG_LENGTH;
+size_t build_tx_packet(const TxParams &params, uint8_t *out_buf) {
+  const bool channel_button = params.type == msg_type::BUTTON;
+  const uint8_t length = channel_button ? button::MSG_LENGTH : TX_MSG_LENGTH;
+  memset(out_buf, 0, length + 1);
+  out_buf[pkt_offset::LENGTH] = length;
   out_buf[pkt_offset::COUNTER] = params.counter;
-  out_buf[pkt_offset::TYPE] = msg_type::BUTTON;
+  out_buf[pkt_offset::TYPE] = params.type;
   out_buf[pkt_offset::TYPE2] = params.type2;
   out_buf[pkt_offset::HOP] = params.hop;
-  out_buf[pkt_offset::SYS] = TX_SYS_ADDR;
-
+  out_buf[pkt_offset::SYS] = defaults::SYS_ADDR;
   out_buf[pkt_offset::CHANNEL] = params.channel;
-
-  // Addresses (all same for direct button press)
   write_addr(&out_buf[pkt_offset::SRC_ADDR], params.src_addr);
   write_addr(&out_buf[pkt_offset::BWD_ADDR], params.src_addr);
   write_addr(&out_buf[pkt_offset::FWD_ADDR], params.src_addr);
+  out_buf[pkt_offset::NUM_DESTS] = defaults::DEST_COUNT;
 
-  // Destination count + channel-based destination (not address)
-  out_buf[pkt_offset::NUM_DESTS] = TX_DEST_COUNT;
-  out_buf[btn_offset::CHANNEL_DEST] = params.channel;
-  out_buf[btn_offset::ZERO_BYTE] = 0x00;
-  out_buf[btn_offset::FIXED_03] = 0x03;
+  // A button addresses one channel. Targeted commands address one receiver.
+  auto *dest = out_buf + pkt_offset::FIRST_DEST;
+  if (channel_button)
+    dest[0] = params.channel;
+  else
+    write_addr(dest, params.dst_addr);
+  auto *prefix = dest + (channel_button ? 1 : ADDR_SIZE);
+  prefix[0] = channel_button ? 0x00 : params.payload_1;
+  prefix[1] = channel_button ? 0x03 : params.payload_2;
 
-  // Build encrypted section at offset 20
-  uint8_t *enc = &out_buf[btn_offset::CRYPTO_CODE];
+  uint8_t *enc = prefix + 2;
   uint16_t code = calc_crypto_code(params.counter);
   enc[payload_offset::CRYPTO_HIGH] = (code >> 8) & 0xFF;
   enc[payload_offset::CRYPTO_LOW] = code & 0xFF;
   enc[payload_offset::COMMAND] = params.command;
-  enc[payload_offset::COMMAND2] = 0;
-  enc[4] = 0;
-  enc[5] = 0;
-  enc[payload_offset::STATE] = 0;
-  enc[payload_offset::PARITY] = 0;
-
-  // Encrypt the 8-byte section in-place
   protocol::msg_encode(enc);
-
-  return button::MSG_LENGTH + 1;
-}
-
-size_t build_group_button_packet(const GroupButtonTxParams& params, uint8_t* out_buf) {
-  // Validate: num_dests must be >= 2 (otherwise use single-dest build_button_packet)
-  if (params.num_dests < 2 || params.num_dests > GROUP_MAX_DESTS || params.dest_channels == nullptr) {
-    return 0;
-  }
-
-  // Validate: resulting packet must fit in TX FIFO
-  // TX buffer = 1 (length byte) + packet_length = 1 + 26 + N
-  uint8_t packet_length = button::GROUP_BASE_LENGTH + params.num_dests;
-  if (static_cast<size_t>(packet_length) + 1 > FIFO_LENGTH) {
-    return 0;
-  }
-
-  // Clear buffer
-  memset(out_buf, 0, static_cast<size_t>(packet_length) + 1);
-
-  // Header fields (identical layout to single-dest button up to byte 16)
-  out_buf[pkt_offset::LENGTH] = packet_length;
-  out_buf[pkt_offset::COUNTER] = params.counter;
-  out_buf[pkt_offset::TYPE] = msg_type::BUTTON;
-  out_buf[pkt_offset::TYPE2] = params.type2;
-  out_buf[pkt_offset::HOP] = params.hop;
-  out_buf[pkt_offset::SYS] = TX_SYS_ADDR;
-  out_buf[pkt_offset::CHANNEL] = button::GROUP_CHANNEL;  // 0x00 = group marker
-
-  // Addresses (all same — our emulated remote)
-  write_addr(&out_buf[pkt_offset::SRC_ADDR], params.src_addr);
-  write_addr(&out_buf[pkt_offset::BWD_ADDR], params.src_addr);
-  write_addr(&out_buf[pkt_offset::FWD_ADDR], params.src_addr);
-
-  // Destination count + channel list
-  out_buf[pkt_offset::NUM_DESTS] = params.num_dests;
-  for (uint8_t i = 0; i < params.num_dests; ++i) {
-    out_buf[pkt_offset::FIRST_DEST + i] = params.dest_channels[i];
-  }
-
-  // Payload bytes (shifted by num_dests relative to single-dest)
-  size_t payload_start = pkt_offset::FIRST_DEST + params.num_dests;
-  out_buf[payload_start] = defaults::PAYLOAD_1;      // 0x00
-  out_buf[payload_start + 1] = defaults::PAYLOAD_2;  // 0x04
-
-  // Encrypted section (8 bytes, immediately after payload_1/payload_2)
-  uint8_t *enc = &out_buf[payload_start + 2];
-  uint16_t code = calc_crypto_code(params.counter);
-  enc[payload_offset::CRYPTO_HIGH] = (code >> 8) & 0xFF;
-  enc[payload_offset::CRYPTO_LOW] = code & 0xFF;
-  enc[payload_offset::COMMAND] = params.command;
-  enc[payload_offset::COMMAND2] = 0;
-  enc[4] = 0;
-  enc[5] = 0;
-  enc[payload_offset::STATE] = 0;
-  enc[payload_offset::PARITY] = 0;
-
-  // Encrypt the 8-byte section in-place
-  protocol::msg_encode(enc);
-
-  return static_cast<size_t>(packet_length) + 1;
-}
-
-CoverStateResult map_cover_state(uint8_t elero_state) {
-  CoverStateResult r{};
-  r.position = -1.0f;  // -1 means "unchanged"
-  r.tilt = 0.0f;
-  r.operation = CoverOp::IDLE;
-  r.is_warning = false;
-  r.warning_msg = nullptr;
-
-  switch (elero_state) {
-    case state::TOP:
-      r.position = 1.0f;  // Fully open
-      r.operation = CoverOp::IDLE;
-      break;
-
-    case state::BOTTOM:
-      r.position = 0.0f;  // Fully closed
-      r.operation = CoverOp::IDLE;
-      break;
-
-    case state::INTERMEDIATE:
-      r.position = 0.5f;  // Intermediate (exact position unknown)
-      r.operation = CoverOp::IDLE;
-      break;
-
-    case state::TILT:
-      r.position = 0.0f;
-      r.tilt = 1.0f;
-      r.operation = CoverOp::IDLE;
-      break;
-
-    case state::TOP_TILT:
-      r.position = 1.0f;
-      r.tilt = 1.0f;
-      r.operation = CoverOp::IDLE;
-      break;
-
-    case state::BOTTOM_TILT:
-      r.position = 0.0f;
-      r.tilt = 1.0f;
-      r.operation = CoverOp::IDLE;
-      break;
-
-    case state::START_MOVING_UP:
-    case state::MOVING_UP:
-      r.operation = CoverOp::OPENING;
-      break;
-
-    case state::START_MOVING_DOWN:
-    case state::MOVING_DOWN:
-      r.operation = CoverOp::CLOSING;
-      break;
-
-    case state::STOPPED:
-      r.operation = CoverOp::IDLE;
-      break;
-
-    case state::BLOCKING:
-      r.is_warning = true;
-      r.warning_msg = "Obstacle detected";
-      r.operation = CoverOp::IDLE;
-      break;
-
-    case state::OVERHEATED:
-      r.is_warning = true;
-      r.warning_msg = "Motor overheated";
-      r.operation = CoverOp::IDLE;
-      break;
-
-    case state::TIMEOUT:
-      r.is_warning = true;
-      r.warning_msg = "Communication timeout";
-      r.operation = CoverOp::IDLE;
-      break;
-
-    case state::UNKNOWN:
-    default:
-      // Keep defaults (position unchanged, idle)
-      break;
-  }
-
-  return r;
+  return length + 1;
 }
 
 }  // namespace esphome::elero::packet

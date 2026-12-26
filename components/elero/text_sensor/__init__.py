@@ -6,10 +6,13 @@ from ..cover import YamlCover
 
 DEPENDENCIES = ["elero"]
 FIELDS = ("rf_state", "position_source", "transition_reason")
-CONFIG_SCHEMA = cv.Schema({
-    cv.Required("cover_id"): cv.use_id(YamlCover),
-    **{cv.Optional(field): text_sensor.text_sensor_schema(entity_category="diagnostic") for field in FIELDS},
-})
+CONFIG_SCHEMA = cv.Schema(
+    {
+        cv.Required("cover_id"): cv.use_id(YamlCover),
+        **{cv.Optional(field): text_sensor.text_sensor_schema(entity_category="diagnostic") for field in FIELDS},
+    }
+)
+
 
 async def to_code(config):
     cover = await cg.get_variable(config["cover_id"])

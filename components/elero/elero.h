@@ -2,14 +2,11 @@
 
 #include "esphome/core/component.h"
 #include "esphome/core/hal.h"
-#include "esphome/core/preferences.h"
-#include "radio_driver.h"
-#include "cc1101.h"
-#include "tx_client.h"
-#include "elero_packet.h"
-#include "elero_strings.h"
-#include "device_type.h"
-#include <string>
+#include "cc1101_driver.h"
+#include "command_sender.h"
+#include "elero_profile.h"
+#include "esphome/core/optional.h"
+#include <vector>
 #include <atomic>
 
 #ifdef USE_ESP32
@@ -17,9 +14,6 @@
 #include <freertos/task.h>
 #include <freertos/queue.h>
 #endif
-
-// Forward declaration for new architecture registry
-namespace esphome { namespace elero { class DeviceRegistry; } }
 
 // Elero RF protocol implementation based on reverse-engineered specifications.
 // Protocol documentation: https://github.com/QuadCorei8085/elero_protocol
@@ -35,63 +29,21 @@ class Sensor;
 
 namespace elero {
 
-/// Decoded RF packet info for WebSocket broadcast
-struct RfPacketInfo {
-  bool is_tx{false};
-  bool tx_success{false};  ///< Radio completion only, never motor acknowledgement
-  int32_t offset_hz{INT32_MIN};  ///< Optional estimate at RX sync
-  uint32_t timestamp_ms;
-  int64_t decoded_at_us{0};  ///< esp_timer_get_time() when decode completed (us, for latency tracking)
-  uint32_t src;           ///< Source address (remote for commands, blind for status)
-  uint32_t dst;           ///< First destination only (diagnostics)
-  uint8_t channel;
-  uint8_t type;           ///< Message type byte (0x6a=command, 0xca=status, etc.)
-  uint8_t type2;          ///< Secondary type byte
-  uint8_t command;        ///< Command byte (for command packets)
-  uint8_t state;          ///< State byte (for status packets)
-  uint8_t cnt;            ///< Rolling counter value from packet
-  float rssi;
-  uint8_t lqi;            ///< Link Quality Indicator (0-127)
-  bool crc_ok;            ///< CRC status from CC1101 appended byte
-  uint8_t hop;
-  uint8_t payload[8];
-  uint8_t dests_len;     ///< Validated RX destination bytes in raw
-  uint8_t raw_len;
-  uint8_t raw[CC1101_FIFO_LENGTH];
-};
-
-/// Copy an immutable driver-completion diagnostic for transport to the main loop.
-inline RfPacketInfo tx_diagnostic(const EleroCommand &cmd, const uint8_t *raw,
-                                  size_t length, bool success, uint32_t now) {
-  RfPacketInfo pkt{};
-  pkt.is_tx = true;
-  pkt.tx_success = success;
-  pkt.timestamp_ms = now;
-  pkt.src = cmd.src_addr;
-  pkt.dst = cmd.type == packet::msg_type::BUTTON && length > packet::pkt_offset::FIRST_DEST
-                ? raw[packet::pkt_offset::FIRST_DEST] : cmd.dst_addr;
-  pkt.channel = cmd.channel; pkt.type = cmd.type; pkt.type2 = cmd.type2;
-  pkt.hop = cmd.hop; pkt.cnt = cmd.counter; pkt.command = cmd.payload[4];
-  pkt.raw_len = length > sizeof(pkt.raw) ? sizeof(pkt.raw) : length;
-  for (size_t i = 0; i < pkt.raw_len; ++i) pkt.raw[i] = raw[i];
-  return pkt;
-}
-
-// String conversion declarations (elero_state_to_string, etc.) are in elero_strings.h
+class YamlCover;
 
 // ─── RF Task IPC Structs ─────────────────────────────────────────────────────
 
 /// Request from main loop -> RF task (via tx_queue).
-/// Uses a union to minimize queue item size (~50 bytes).
+/// TX and frequency updates use the same radio task.
 struct RfTaskRequest {
   enum class Type : uint8_t { TX, REINIT_FREQ } type;
   uint32_t diagnostic_epoch{0};
   uint32_t queued_us{0};
   uint32_t generation{0};
   uint8_t packets{1};
-  TxClient *client{nullptr};  ///< TX: completion callback target (stable ptr on Device)
+  CommandSender *client{nullptr};  ///< TX: completion callback target (owned by the YAML cover)
   union {
-    EleroCommand cmd;                            ///< TX: command to transmit
+    packet::TxParams cmd;                            ///< TX: command to transmit
     struct { uint8_t f2, f1, f0; } freq;         ///< REINIT_FREQ: new frequency registers
   };
 
@@ -100,21 +52,13 @@ struct RfTaskRequest {
 
 /// Result from RF task -> main loop (via tx_done_queue).
 struct TxResult {
-  TxClient *client{nullptr};  ///< nullptr for fire-and-forget (raw TX)
+  CommandSender *client{nullptr};
   bool success{false};
-  RfPacketInfo packet{};
+  uint32_t timestamp_ms{0};
+  uint8_t raw_len{0};
+  uint8_t raw[CC1101_FIFO_LENGTH]{};
   uint32_t generation{0};
 };
-
-}  // namespace elero
-}  // namespace esphome
-
-// Lock payload size invariant: decode_packet memcpy's ParseResult::payload -> RfPacketInfo::payload
-static_assert(sizeof(esphome::elero::RfPacketInfo::payload) == sizeof(esphome::elero::packet::ParseResult::payload),
-              "RfPacketInfo::payload and ParseResult::payload must have the same size");
-
-namespace esphome {
-namespace elero {
 
 class Elero : public Component {
  public:
@@ -125,46 +69,29 @@ class Elero : public Component {
   void dump_config() override;
   float get_setup_priority() const override { return setup_priority::DATA; }
 
-  /// Dispatch a decoded packet (slow path — logging, registry, sensors).
+  /// Dispatch a decoded packet (slow path — logging and cover updates).
   /// Called from main loop only (Core 1).
   void dispatch_packet(const RfPacketInfo &pkt);
 
   // Non-blocking TX API for CommandSender.
   // Posts command to RF task queue. Returns true if queued, false if queue full.
-  // Completion is notified asynchronously via TxClient::on_tx_complete() on Core 1.
-  [[nodiscard]] bool request_tx(TxClient *client, const EleroCommand &cmd, uint8_t packets = 1);
-
-  // Raw TX API (for WebSocket debugging/testing) — fire-and-forget via queue.
-  [[nodiscard]] bool send_raw_command(uint32_t dst_addr, uint32_t src_addr, uint8_t channel,
-                                      uint8_t command,
-                                      uint8_t payload_1 = packet::defaults::PAYLOAD_1,
-                                      uint8_t payload_2 = packet::defaults::PAYLOAD_2,
-                                      uint8_t type = packet::msg_type::COMMAND,
-                                      uint8_t type2 = packet::defaults::TYPE2,
-                                      uint8_t hop = packet::defaults::HOP);
+  // Completion is notified asynchronously via CommandSender::on_tx_complete() on Core 1.
+  [[nodiscard]] bool request_tx(CommandSender *client, const packet::TxParams &cmd, uint8_t packets = 1);
 
 #ifdef USE_SENSOR
   void set_stats_tx_success_sensor(sensor::Sensor *s) { stats_tx_success_ = s; }
   void set_stats_tx_fail_sensor(sensor::Sensor *s) { stats_tx_fail_ = s; }
-  void set_stats_tx_recover_sensor(sensor::Sensor *s) { stats_tx_recover_ = s; }
   void set_stats_rx_packets_sensor(sensor::Sensor *s) { stats_rx_packets_ = s; }
   void set_stats_rx_drops_sensor(sensor::Sensor *s) { stats_rx_drops_ = s; }
-  void set_stats_fifo_overflows_sensor(sensor::Sensor *s) { stats_fifo_overflows_ = s; }
-  void set_stats_watchdog_sensor(sensor::Sensor *s) { stats_watchdog_ = s; }
-  void set_stats_dispatch_latency_sensor(sensor::Sensor *s) { stats_dispatch_latency_ = s; }
-  void set_stats_queue_transit_sensor(sensor::Sensor *s) { stats_queue_transit_ = s; }
   void set_stats_last_rx_age_sensor(sensor::Sensor *s) { stats_last_rx_age_ = s; }
 #endif
 
   // ── Radio driver ──────────────────────────────────────────────────────────
-  void set_driver(RadioDriver *d) { driver_ = d; }
-  RadioDriver *get_driver() const { return driver_; }
+  void set_driver(CC1101Driver *d) { driver_ = d; }
+  CC1101Driver *get_driver() const { return driver_; }
 
-  // ── IRQ pin (for ISR setup — driver doesn't own the pin, hub does) ────────
+  // ── IRQ pin (GDO0) ────────
   void set_irq_pin(InternalGPIOPin *pin) { irq_pin_ = pin; }
-  /// @deprecated Use set_irq_pin instead. Kept for backward YAML compatibility.
-  void set_gdo0_pin(InternalGPIOPin *pin) { irq_pin_ = pin; }
-
   void set_freq0(uint8_t freq) { freq0_.store(freq); }
   void set_freq1(uint8_t freq) { freq1_.store(freq); }
   void set_freq2(uint8_t freq) { freq2_.store(freq); }
@@ -188,9 +115,7 @@ class Elero : public Component {
   void log_diagnostics() const;
 
 
-  // Unified device registry
-  void set_registry(DeviceRegistry *reg) { registry_ = reg; }
-  DeviceRegistry *get_registry() const { return registry_; }
+  void add_cover(YamlCover *cover) { covers_.push_back(cover); }
 
   void reinit_frequency(uint8_t freq2, uint8_t freq1, uint8_t freq0);
   uint8_t get_freq0() const { return freq0_.load(); }
@@ -200,7 +125,6 @@ class Elero : public Component {
  private:
   // ─── Protocol-level methods (stay on Elero — not hardware) ─────────────────
   [[nodiscard]] optional<RfPacketInfo> decode_packet(const uint8_t *buf, size_t buf_len);
-  void build_tx_packet_(const EleroCommand &cmd);  // Build packet in msg_tx_
   void decode_fifo_packets_(size_t fifo_count, int32_t offset_hz);  // Parse multiple packets from FIFO buffer
 
   // ─── RF task entry point ───────────────────────────────────────────────────
@@ -228,17 +152,15 @@ class Elero : public Component {
   uint32_t diagnostic_reported_epoch_{0};  ///< Main loop only.
 
   // ─── Main loop-exclusive state ─────────────────────────────────────────────
-  RadioDriver *driver_{nullptr};         ///< Radio hardware driver (CC1101, SX1262, etc.)
-  InternalGPIOPin *irq_pin_{nullptr};    ///< Radio IRQ pin (GDO0 for CC1101, DIO1 for SX1262)
-
-  // Unified device registry
-  DeviceRegistry *registry_{nullptr};
+  CC1101Driver *driver_{nullptr};
+  InternalGPIOPin *irq_pin_{nullptr};
+  std::vector<YamlCover *> covers_;
+  void cancel_pending_();
 
   const char *version_{"unknown"};
 
   // ─── RF Stats (mixed core access) ──────────────────────────────────────────
   // Core 0 atomics (incremented on RF task, read on Core 1)
-  std::atomic<uint32_t> stat_tx_recover_{0};
   std::atomic<uint32_t> stat_rx_drops_{0};
   std::atomic<uint32_t> max_rf_gap_ms_{0};
   std::atomic<uint32_t> max_queue_us_{0}, idle_timeouts_{0}, idle_notifies_{0};
@@ -259,23 +181,16 @@ class Elero : public Component {
   uint32_t stat_tx_fail_{0};
   uint32_t stat_rx_packets_{0};
   uint32_t stat_last_rx_ms_{0};
-  float stat_dispatch_latency_us_{0};
-  float stat_queue_transit_us_{0};
   uint32_t last_stats_publish_ms_{0};
 
   void publish_stats_();
 
 #ifdef USE_SENSOR
-  // Internal diagnostic sensors (optional, created by codegen when auto_stats: true)
+  // Optional RF sensors
   sensor::Sensor *stats_tx_success_{nullptr};
   sensor::Sensor *stats_tx_fail_{nullptr};
-  sensor::Sensor *stats_tx_recover_{nullptr};
   sensor::Sensor *stats_rx_packets_{nullptr};
   sensor::Sensor *stats_rx_drops_{nullptr};
-  sensor::Sensor *stats_fifo_overflows_{nullptr};
-  sensor::Sensor *stats_watchdog_{nullptr};
-  sensor::Sensor *stats_dispatch_latency_{nullptr};
-  sensor::Sensor *stats_queue_transit_{nullptr};
   sensor::Sensor *stats_last_rx_age_{nullptr};
 #endif
 

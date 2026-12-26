@@ -1,6 +1,6 @@
 #pragma once
 
-#include "radio_driver.h"
+#include "cc1101.h"
 
 #include <cstdint>
 

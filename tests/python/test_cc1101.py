@@ -18,8 +18,12 @@ def test_cc1101(tmp_path):
         stub.parent.mkdir(parents=True, exist_ok=True)
         stub.write_text('#include "fake_radio.h"\n')
     sources = [
-        src / "cc1101_driver.cpp", src / "cc1101_tx_fsm.cpp", src / "elero_packet.cpp",
-        src / "time_provider.cpp", root / "tests/cc1101.cpp", root / "tests/frames.cpp",
+        src / "cc1101_driver.cpp",
+        src / "cc1101_tx_fsm.cpp",
+        src / "elero_packet.cpp",
+        src / "cover/cover_sm.cpp",
+        root / "tests/cc1101.cpp",
+        root / "tests/frames.cpp",
     ]
     exe = tmp_path / "radio.exe"
     if Path(compiler).stem.lower() == "cl":

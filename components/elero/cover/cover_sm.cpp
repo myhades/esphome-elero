@@ -2,11 +2,13 @@
 /// @brief Cover state machine transition implementations.
 
 #include "cover_sm.h"
-#include "overloaded.h"
-#include "elero_packet.h"
+#include "../elero_packet.h"
 #include <algorithm>
 
 namespace esphome::elero::cover_sm {
+
+template<class... Ts> struct overloaded : Ts... { using Ts::operator()...; };
+template<class... Ts> overloaded(Ts...) -> overloaded<Ts...>;
 
 // ─── Position helpers ───────────────────────────────────────────────────────
 

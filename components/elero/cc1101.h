@@ -10,6 +10,56 @@ namespace elero {
 
 // ─── FIFO Length ─────────────────────────────────────────────────────────────
 constexpr uint8_t CC1101_FIFO_LENGTH = 64;
+constexpr uint8_t CC1101_MAX_BODY = 60;
+constexpr uint8_t CC1101_APPEND_SIZE = 2;
+static_assert(1 + CC1101_MAX_BODY + CC1101_APPEND_SIZE <= CC1101_FIFO_LENGTH);
+
+namespace cc1101_status {
+// ── RXBYTES / TXBYTES register value masks ──
+constexpr uint8_t RXBYTES_OVERFLOW_BIT = 0x80; ///< Bit 7 of RXBYTES register: RXFIFO overflow
+constexpr uint8_t BYTE_COUNT_MASK = 0x7F;     ///< RXBYTES/TXBYTES count (bits 6:0)
+
+// ── SPI status byte layout (returned with every SPI transaction) ──
+//   Bit 7:    CHIP_RDY (0 = crystal stable, 1 = not ready)
+//   Bits 6:4: STATE (000=IDLE, 001=RX, 010=TX, 011=FSTXON,
+//             100=CAL, 101=SETTLING, 110=RXFIFO_OVF, 111=TXFIFO_UFL)
+//   Bits 3:0: FIFO_BYTES_AVAILABLE
+constexpr uint8_t SPI_CHIP_RDY = 0x80;           ///< Bit 7: chip not ready when set
+constexpr uint8_t SPI_STATE_MASK = 0x70;          ///< Bits 6:4: radio state
+constexpr uint8_t SPI_STATE_RXFIFO_OVERFLOW = 0x60;  ///< STATE=110: RXFIFO overflow
+constexpr uint8_t SPI_STATE_TXFIFO_UNDERFLOW = 0x70; ///< STATE=111: TXFIFO underflow
+
+// ── Other register value masks ──
+constexpr uint8_t MARCSTATE_MASK = 0x1F;      ///< MARCSTATE value mask (bits 4:0)
+constexpr uint8_t LQI_MASK = 0x7F;            ///< LQI value mask (bits 6:0)
+constexpr uint8_t CRC_OK_BIT = 0x80;          ///< CRC OK flag (bit 7, in LQI byte)
+
+// ── VERSION register expected values ──
+constexpr uint8_t VERSION_NOT_CONNECTED_LOW = 0x00;   ///< VERSION reads 0x00 when chip absent
+constexpr uint8_t VERSION_NOT_CONNECTED_HIGH = 0xFF;  ///< VERSION reads 0xFF when chip absent
+}  // namespace cc1101_status
+
+/// Current radio mode — tracks the half-duplex state.
+/// Callers can assert mode before RX/TX operations.
+enum class RadioMode : uint8_t {
+  RX,  ///< Radio is receiving (default idle state)
+  TX,  ///< Radio is transmitting (FIFO loaded, TX in progress)
+};
+
+/// Result of polling the TX state machine.
+enum class TxPollResult : uint8_t {
+  PENDING,  ///< TX still in progress
+  SUCCESS,  ///< TX completed successfully
+  FAILED,   ///< TX failed (timeout, hardware error)
+};
+
+/// Radio health status from periodic watchdog check.
+enum class RadioHealth : uint8_t {
+  OK,             ///< Radio in expected RX state
+  FIFO_OVERFLOW,  ///< RX FIFO overflow (deaf until flushed)
+  STUCK,          ///< Radio stuck in unexpected state (e.g., IDLE)
+  UNRECOVERABLE,  ///< Unrecoverable error
+};
 
 // ─── Type of transfers ───────────────────────────────────────────────────────
 constexpr uint8_t CC1101_WRITE_BURST = 0x40;

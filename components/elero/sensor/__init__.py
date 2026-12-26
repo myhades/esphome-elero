@@ -13,19 +13,30 @@ STATS = {
     "rx_drops": "set_stats_rx_drops_sensor",
     "last_rx_age": "set_stats_last_rx_age_sensor",
 }
-STATS_SCHEMA = cv.Schema({
-    cv.GenerateID("elero_id"): cv.use_id(elero),
-    **{cv.Optional(key): sensor.sensor_schema(
-        accuracy_decimals=0, entity_category="diagnostic",
-        **({"unit_of_measurement": "ms"} if key == "last_rx_age" else {"state_class": "total_increasing"})
-    ) for key in STATS},
-})
+STATS_SCHEMA = cv.Schema(
+    {
+        cv.GenerateID("elero_id"): cv.use_id(elero),
+        **{
+            cv.Optional(key): sensor.sensor_schema(
+                accuracy_decimals=0,
+                entity_category="diagnostic",
+                **({"unit_of_measurement": "ms"} if key == "last_rx_age" else {"state_class": "total_increasing"}),
+            )
+            for key in STATS
+        },
+    }
+)
 
 RSSI_SCHEMA = sensor.sensor_schema(
-    unit_of_measurement="dBm", accuracy_decimals=0, icon="mdi:wifi",
-    device_class="signal_strength", state_class="measurement", entity_category="diagnostic",
+    unit_of_measurement="dBm",
+    accuracy_decimals=0,
+    icon="mdi:wifi",
+    device_class="signal_strength",
+    state_class="measurement",
+    entity_category="diagnostic",
 ).extend({cv.Required("cover_id"): cv.use_id(YamlCover)})
 CONFIG_SCHEMA = cv.Any(RSSI_SCHEMA, STATS_SCHEMA)
+
 
 async def to_code(config):
     if "cover_id" in config:

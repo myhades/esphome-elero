@@ -1,15 +1,15 @@
 #pragma once
 
 #include "elero_packet.h"
-#include "time_provider.h"
-#include "tx_client.h"
+#include "esphome/core/hal.h"
+#include <atomic>
 #include "esphome/core/log.h"
 #include <queue>
 
 namespace esphome {
 namespace elero {
 
-/// Non-blocking command queue and transmission logic for Elero cover and light components.
+/// Non-blocking command queue and transmission logic for Elero Raffstore commands.
 ///
 /// One counter per logical command, shared across every repeat in its burst.
 ///
@@ -17,7 +17,7 @@ namespace elero {
 ///   IDLE ──enqueue()──▶ WAIT_DELAY ──request_tx()──▶ TX_PENDING
 ///                           ▲                            │
 ///                           └────on_tx_complete()────────┘
-class CommandSender : public TxClient {
+class CommandSender {
  public:
   enum class State : uint8_t {
     IDLE,
@@ -27,9 +27,16 @@ class CommandSender : public TxClient {
 
   static constexpr uint32_t TX_PENDING_TIMEOUT_MS = packet::timing::TX_PENDING_TIMEOUT;
 
-  CommandSender() = default;
+  explicit CommandSender(uint8_t counter = 1) { command_.counter = counter; }
 
-  template<typename Hub>
+  // The RF task only reads generation. All queue mutations run on the main loop.
+  uint32_t generation() const { return generation_.load(); }
+  void complete_if_current(uint32_t generation, bool success) {
+    if (generation == this->generation())
+      on_tx_complete(success);
+  }
+
+  template <typename Hub>
   void process_queue(uint32_t now, Hub *parent, const char *tag) {
     this->log_tag_ = tag;
 
@@ -53,23 +60,9 @@ class CommandSender : public TxClient {
         }
 
         {
-          const auto &entry = this->command_queue_.front();
-          if (entry.explicit_encoding) {
-            const uint8_t counter = this->command_.counter;
-            this->command_ = entry.encoding;
-            this->command_.counter = counter;
-          } else {
-            this->command_.diagnostic = false;
-            this->command_.payload[4] = entry.cmd;
-            this->command_.type = entry.type;
-            if (entry.type == packet::msg_type::BUTTON) {
-              this->command_.type2 = packet::button::TYPE2;
-              this->command_.hop = packet::button::HOP;
-            } else {
-              this->command_.type2 = packet::defaults::TYPE2;
-              this->command_.hop = packet::defaults::HOP;
-            }
-          }
+          const uint8_t counter = command_.counter;
+          command_ = command_queue_.front().encoding;
+          command_.counter = counter;
         }
 
         // The RF task owns repeat timing. Only submit unsent frames after a failure.
@@ -77,22 +70,22 @@ class CommandSender : public TxClient {
           this->state_ = State::TX_PENDING;
           this->tx_start_time_ = now;
           ESP_LOGD(tag, "TX queued to radio for 0x%06x cmd=0x%02x, packet %d/%d",
-                   this->command_.dst_addr, this->command_.payload[4],
-                   this->send_packets_ + 1, this->command_queue_.front().packets);
+                   static_cast<unsigned>(this->command_.dst_addr), this->command_.command, this->send_packets_ + 1,
+                   this->command_queue_.front().packets);
         } else {
-          ESP_LOGVV(tag, "Radio busy for 0x%06x, will retry", this->command_.dst_addr);
+          ESP_LOGVV(tag, "Radio busy for 0x%06x, will retry", static_cast<unsigned>(this->command_.dst_addr));
         }
         break;
 
       case State::TX_PENDING:
         if ((now - this->tx_start_time_) > TX_PENDING_TIMEOUT_MS) {
-          this->cancel_pending();
+          ++generation_;
           ESP_LOGW(tag, "TX_PENDING timeout for 0x%06x after %ums, treating as failure",
-                   this->command_.dst_addr, TX_PENDING_TIMEOUT_MS);
+                   static_cast<unsigned>(this->command_.dst_addr), static_cast<unsigned>(TX_PENDING_TIMEOUT_MS));
           ++this->send_retries_;
           if (this->send_retries_ > packet::limits::SEND_RETRIES) {
             ESP_LOGE(tag, "Max retries for 0x%06x after timeout, dropping command 0x%02x",
-                     this->command_.dst_addr, this->command_.payload[4]);
+                     static_cast<unsigned>(this->command_.dst_addr), this->command_.command);
             this->advance_queue_();
           } else {
             uint32_t backoff_ms = this->calculate_backoff_ms_();
@@ -104,91 +97,62 @@ class CommandSender : public TxClient {
     }
   }
 
-  void on_tx_complete(bool success) override {
+  void on_tx_complete(bool success) {
     if (this->state_ != State::TX_PENDING) {
       ESP_LOGD(this->log_tag_, "Ignoring stale on_tx_complete for 0x%06x (state=%d, success=%d)",
-               this->command_.dst_addr, static_cast<int>(this->state_), success);
+               static_cast<unsigned>(this->command_.dst_addr), static_cast<int>(this->state_), success);
       return;
     }
 
-    uint32_t now = get_time_provider().millis();
+    uint32_t now = millis();
     this->last_tx_time_ = now;
 
     if (success) {
       this->send_retries_ = 0;
       ++this->send_packets_;
 
-      uint8_t target_packets = this->command_queue_.empty()
-          ? packet::button::PACKETS
-          : this->command_queue_.front().packets;
+      uint8_t target_packets =
+          this->command_queue_.empty() ? packet::button::PACKETS : this->command_queue_.front().packets;
       if (this->send_packets_ >= target_packets) {
-        ESP_LOGD(this->log_tag_, "Command 0x%02x to 0x%06x RF burst complete (%d packets); motor acceptance unconfirmed",
-                 this->command_.payload[4], this->command_.dst_addr, this->send_packets_);
+        ESP_LOGD(this->log_tag_,
+                 "Command 0x%02x to 0x%06x RF burst complete (%d packets); motor acceptance unconfirmed",
+                 this->command_.command, static_cast<unsigned>(this->command_.dst_addr), this->send_packets_);
         this->advance_queue_();
       }
     } else {
       ++this->send_retries_;
-      ESP_LOGD(this->log_tag_, "TX retry %d/%d for 0x%06x",
-               this->send_retries_, packet::limits::SEND_RETRIES, this->command_.dst_addr);
+      ESP_LOGD(this->log_tag_, "TX retry %d/%d for 0x%06x", this->send_retries_, packet::limits::SEND_RETRIES,
+               static_cast<unsigned>(this->command_.dst_addr));
 
       if (this->send_retries_ > packet::limits::SEND_RETRIES) {
         ESP_LOGE(this->log_tag_, "Max retries for 0x%06x, dropping command 0x%02x",
-                 this->command_.dst_addr, this->command_.payload[4]);
+                 static_cast<unsigned>(this->command_.dst_addr), this->command_.command);
         this->advance_queue_();
       } else {
         uint32_t backoff_ms = this->calculate_backoff_ms_();
-        ESP_LOGD(this->log_tag_, "Backoff %ums before retry", backoff_ms);
+        ESP_LOGD(this->log_tag_, "Backoff %ums before retry", static_cast<unsigned>(backoff_ms));
         this->next_attempt_ms_ = now + backoff_ms;
         this->state_ = State::WAIT_DELAY;
       }
     }
   }
 
-  /// Enqueue a command byte for transmission.
-  /// Callers are responsible for appending follow-up commands:
-  ///   - Covers: enqueue(UP/DOWN) + enqueue(CHECK) to get "moving" status
-  ///   - Lights: enqueue(UP/DOWN) + enqueue(RELEASE) to stop dimming
-  /// Consecutive duplicate commands (same cmd + type) are collapsed.
-  /// @param cmd_byte The command byte to send
-  /// @param packets Number of RF packets (default: 3 for button protocol)
-  /// @param type Packet type: BUTTON (0x44) or COMMAND (0x6a)
-  /// @return true if queued successfully, false if queue is full
-  [[nodiscard]] bool enqueue(uint8_t cmd_byte,
-                             uint8_t packets = packet::button::PACKETS,
-                             uint8_t type = packet::msg_type::BUTTON) {
-    if (!packets || packets > packet::button::PACKETS) return false;
-    // Collapse consecutive duplicates (same cmd AND type)
-    if (!this->command_queue_.empty() &&
-        this->command_queue_.back().cmd == cmd_byte &&
-        this->command_queue_.back().type == type) {
-      return true;
-    }
-    if (this->command_queue_.size() >= packet::limits::MAX_COMMAND_QUEUE) {
-      ESP_LOGW("elero.tx", "Command queue full, dropping cmd 0x%02x", cmd_byte);
-      return false;
-    }
-    this->command_queue_.push({cmd_byte, packets, type});
-
-    return true;
-  }
-
   /// Snapshot explicit framing at enqueue time; later CHECKs cannot overwrite it.
-  [[nodiscard]] bool enqueue_encoded(const EleroCommand &encoding, uint8_t packets) {
-    if (!packets || packets > packet::button::PACKETS) return false;
+  [[nodiscard]] bool enqueue_encoded(const packet::TxParams &encoding, uint8_t packets) {
+    if (!packets || packets > packet::button::PACKETS)
+      return false;
     if (this->command_queue_.size() >= packet::limits::MAX_COMMAND_QUEUE) {
       ESP_LOGW("elero.tx", "Command queue full, rejecting encoded command");
       return false;
     }
-    QueueEntry entry{encoding.payload[4], packets, encoding.type};
-    entry.explicit_encoding = true;
-    entry.encoding = encoding;
-    this->command_queue_.push(entry);
+    command_queue_.push({encoding, packets});
     return true;
   }
 
   void clear_queue() {
     // STOP can interrupt a burst between frames or during retry backoff.
-    if (this->state_ == State::TX_PENDING) this->cancel_pending();
+    if (this->state_ == State::TX_PENDING)
+      ++generation_;
     // Once handed to the radio, that counter is spent even if the IRQ was lost.
     if (this->state_ == State::TX_PENDING || this->send_packets_ || this->send_retries_)
       this->increase_counter_();
@@ -202,17 +166,10 @@ class CommandSender : public TxClient {
 
   State state() const { return this->state_; }
   bool is_busy() const { return this->state_ != State::IDLE || !this->command_queue_.empty(); }
-  bool has_pending_commands() const { return !this->command_queue_.empty(); }
   size_t queue_size() const { return this->command_queue_.size(); }
-  uint8_t current_tx_retries() const { return this->send_retries_; }
-  uint32_t last_tx_ms() const { return this->last_tx_time_; }
-  EleroCommand &command() { return this->command_; }
-  const EleroCommand &command() const { return this->command_; }
 
  private:
-  static bool time_reached_(uint32_t now, uint32_t deadline) {
-    return static_cast<int32_t>(now - deadline) >= 0;
-  }
+  static bool time_reached_(uint32_t now, uint32_t deadline) { return static_cast<int32_t>(now - deadline) >= 0; }
 
   uint32_t calculate_backoff_ms_() const {
     uint8_t shift = (this->send_retries_ < 4) ? this->send_retries_ : 3;
@@ -226,7 +183,6 @@ class CommandSender : public TxClient {
     }
     this->send_packets_ = 0;
     this->send_retries_ = 0;
-    this->command_.num_dests = 0;  // Clear group fields after each command drains
     this->increase_counter_();
     this->state_ = this->command_queue_.empty() ? State::IDLE : State::WAIT_DELAY;
     if (this->state_ == State::WAIT_DELAY) {
@@ -234,17 +190,15 @@ class CommandSender : public TxClient {
     }
   }
 
-  void increase_counter_() {
-    this->command_.counter = packet::next_counter(this->command_.counter);
-  }
+  void increase_counter_() { this->command_.counter = packet::next_counter(this->command_.counter); }
 
   struct QueueEntry {
-    uint8_t cmd; uint8_t packets; uint8_t type;
-    bool explicit_encoding{false};
-    EleroCommand encoding{};
+    packet::TxParams encoding;
+    uint8_t packets;
   };
 
-  EleroCommand command_{1, 0, 0, 0, 0, 0, 0, {0}};
+  std::atomic<uint32_t> generation_{0};
+  packet::TxParams command_{};
   std::queue<QueueEntry> command_queue_;
 
   State state_{State::IDLE};
