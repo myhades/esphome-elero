@@ -2,7 +2,7 @@
 name = "esphome-elero"
 version = "0.2.0"
 description = "ESPHome external component for Elero wireless blinds"
-readme = "README.md"
+readme = "../README.md"
 requires-python = ">=3.12,<3.15"
 dependencies = []
 
@@ -40,7 +40,7 @@ ignore = [
 known-first-party = ["esphome"]
 
 [tool.pytest.ini_options]
-testpaths = ["tests/python"]
+testpaths = ["../tests/python"]
 
 [tool.ruff.format]
 quote-style = "double"

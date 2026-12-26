@@ -15,7 +15,7 @@ external_components:
     refresh: 0s
 ```
 
-[configs/raffstore.yaml](configs/raffstore.yaml) is a complete example for
+[raffstore.yaml](components/examples/raffstore.yaml) is a complete example for
 the ESP32-S3 N16R8. Its local source path is relative to that file. Use the
 GitHub source above for Device Builder. Replace the example pins, addresses,
 channel and credentials with the values for your installation.
@@ -51,12 +51,17 @@ All sources live in [components/elero](components/elero).
 
 ## Development
 
-Run `uv run --frozen pytest -q` with a C++17 compiler available. Tests use
-a simulated SPI bus, example RF captures, travel timing and ESPHome code
-generation. They do not connect to a device.
+Run `uv run --directory scripts --frozen pytest -q` from the repository root
+with a C++17 compiler available. The tests in [tests/](tests) cover simulated
+SPI, RF captures, travel timing and ESPHome code generation without a device.
+To reuse a virtual environment, set `UV_PROJECT_ENVIRONMENT` to its absolute path.
+
+The Python project, lockfile and mise tasks live in [scripts/](scripts).
+To enable the optional Gitleaks hook, run
+`pre-commit install --config scripts/.pre-commit-config.yaml` from the root.
 
 For local builds, point a private YAML at this repository's `components`
-directory and keep a fixed build path. The ignored `config.dev.local.json`
+directory and keep a fixed build path. The ignored `scripts/config.dev.local.json`
 can specify `python`, `config` and `device`. Run `python scripts/dev.py build`
 to compile, `upload` to reuse the binary, or `deploy` for both. The optional
 `baseline` fields `config`, `file` and `sha256` enable `rollback`.
@@ -65,7 +70,7 @@ Diagnostic modes are 0 for normal operation, 1 for receive only and 2 for
 explicit debug bursts. Wait for `DIAG ... ready=1` before recording. Changing
 mode cancels queued work and lets an in-flight frame finish. Modes reset
 on reboot. The native logs include `RX_META`, `RX_ROUTE`, `RX_OFFSET` when
-available, and `DIAG_RX`. An optional [Home Assistant template](configs/ha-rssi-attributes.yaml)
+available, and `DIAG_RX`. An optional [Home Assistant template](components/examples/ha-rssi-attributes.yaml)
 combines RF details as sensor attributes.
 
 ## Credits

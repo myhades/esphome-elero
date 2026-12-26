@@ -15,7 +15,7 @@ def main():
     parser.add_argument("config", nargs="?", help="Existing local YAML; defaults to the private profile")
     parser.add_argument("--device", help="Existing device IP/hostname for upload or logs")
     parser.add_argument("--file", help="Previously compiled OTA binary, for upload only")
-    parser.add_argument("--profile", type=Path, default=Path(__file__).resolve().parents[1] / "config.dev.local.json")
+    parser.add_argument("--profile", type=Path, default=Path(__file__).resolve().with_name("config.dev.local.json"))
     parser.add_argument("--dry-run", action="store_true", help="Show commands without compiling or connecting")
     args = parser.parse_args()
 
@@ -50,7 +50,7 @@ def main():
             parser.error("The saved baseline binary checksum has changed")
 
     if not config or not Path(config).is_file():
-        parser.error("Provide an existing YAML config, or set config in config.dev.local.json")
+        parser.error(f"Provide an existing YAML config, or set config in {args.profile}")
     if binary and not Path(binary).is_file():
         parser.error("The specified OTA binary is missing")
 
