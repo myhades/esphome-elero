@@ -6,7 +6,8 @@ import esphome.codegen as cg
 import esphome.config_validation as cv
 from esphome import pins
 from esphome.components import spi
-from esphome.const import CONF_ID
+from esphome.const import CONF_CLK_PIN, CONF_ID, CONF_MISO_PIN, CONF_MOSI_PIN, CONF_SPI_ID
+from esphome.core import CORE
 
 DEPENDENCIES = ["spi", "esp32"]
 elero_ns = cg.esphome_ns.namespace("elero")
@@ -29,11 +30,18 @@ CONFIG_SCHEMA = cv.All(
     }).extend(cv.COMPONENT_SCHEMA).extend(spi.spi_device_schema(cs_pin_required=True)),
 )
 
+FINAL_VALIDATE_SCHEMA = spi.final_validate_device_schema("elero", require_mosi=True, require_miso=True)
+
+
 async def to_code(config):
     var = cg.new_Pvariable(config[CONF_ID])
     await cg.register_component(var, config)
     driver = cg.new_Pvariable(config["driver_id"])
     await spi.register_spi_device(driver, config)
+    # Reuse the same GPIO objects. This runs before App.setup() hands the bus to SPI.
+    bus = next(b for b in CORE.config["spi"] if b[CONF_ID] == config[CONF_SPI_ID])
+    clk, si, so = [await cg.get_variable(bus[k][CONF_ID]) for k in (CONF_CLK_PIN, CONF_MOSI_PIN, CONF_MISO_PIN)]
+    cg.add(driver.prepare_spi(clk, si, so))
     for key in ("freq0", "freq1", "freq2"):
         cg.add(getattr(driver, f"set_{key}")(config[key]))
         cg.add(getattr(var, f"set_{key}")(config[key]))

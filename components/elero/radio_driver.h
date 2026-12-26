@@ -58,7 +58,7 @@ class RadioDriver {
   virtual bool init() = 0;
 
   /// Software reset the radio chip.
-  virtual void reset() = 0;
+  virtual bool reset() = 0;
 
   // ── IRQ flag ───────────────────────────────────────────────────────────────
 

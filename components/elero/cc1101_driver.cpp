@@ -5,6 +5,8 @@
 
 #ifdef USE_ESP32
 #include <esp_timer.h>
+#include <esp_system.h>
+#include <driver/gpio.h>
 #endif
 
 namespace esphome {
@@ -17,6 +19,7 @@ CC1101Driver::CC1101Driver() : tx_fsm_(*this) {}
 // ─── SpiTransaction RAII Implementation ───────────────────────────────────
 SpiTransaction::SpiTransaction(CC1101Driver *driver) : driver_(driver) {
   driver_->enable();
+  ready_ = driver_->wait_ready_();
 }
 
 SpiTransaction::~SpiTransaction() {
@@ -25,17 +28,51 @@ SpiTransaction::~SpiTransaction() {
 
 // ─── RadioDriver Interface ────────────────────────────────────────────────
 
-bool CC1101Driver::init() {
-  this->spi_setup();
-  // Best effort on warm boots. Never read the FIFO or write flash for this snapshot.
-  this->boot_marc_ = this->read_status_reliable_(CC1101_MARCSTATE);
-  this->boot_rx_ = this->read_status_reliable_(CC1101_RXBYTES);
-  this->boot_tx_ = this->read_status_reliable_(CC1101_TXBYTES);
-  this->boot_pkt_ = this->read_status(CC1101_PKTSTATUS);
-  this->reset();
+void CC1101Driver::prepare_spi(InternalGPIOPin *clk, InternalGPIOPin *si, InternalGPIOPin *so) {
+  this->so_ = so;
+#ifdef USE_ESP32
+  this->cold_start_ = esp_reset_reason() != ESP_RST_SW;
+#endif
+  // SWRS061I 19.1.2. Drive the power-up preamble before ESPHome assigns
+  // the pins to the SPI peripheral. Keep CS high across bus initialization.
+  this->cs_->digital_write(true);
+  this->cs_->setup();
+  this->cs_->digital_write(true);
+  if (!this->cold_start_) return;
+  si->setup();
+  si->digital_write(false);
+  clk->setup();
+  clk->digital_write(true);
+  esp_rom_delay_us(2);
+  this->cs_->digital_write(false);
+  esp_rom_delay_us(45);
+  this->cs_->digital_write(true);
+  esp_rom_delay_us(45);
+  clk->digital_write(false);
+}
 
-  // Wait for crystal oscillator to stabilize after reset (CC1101 datasheet: ~1ms typical)
-  delay(5);
+bool CC1101Driver::wait_ready_() {
+  // SO doubles as CHIP_RDYn while CSn is asserted. Do not clock any
+  // command until the oscillator is ready. Bound failures on a broken bus.
+  for (unsigned i = 0; i < 1000; ++i) {
+    if (!this->so_->digital_read()) return true;
+    esp_rom_delay_us(2);
+  }
+  if (++this->ready_timeouts_ == 1) ESP_LOGW(TAG, "SPI timeout waiting for SO low");
+  return false;
+}
+
+bool CC1101Driver::init() {
+  if (!this->so_) return false;
+  this->spi_setup();
+  // On a cold start SRES must be the first SPI command after the pulse.
+  if (!this->cold_start_) {
+    this->boot_marc_ = this->read_status_reliable_(CC1101_MARCSTATE);
+    this->boot_rx_ = this->read_status_reliable_(CC1101_RXBYTES);
+    this->boot_tx_ = this->read_status_reliable_(CC1101_TXBYTES);
+    this->boot_pkt_ = this->read_status(CC1101_PKTSTATUS);
+  }
+  if (!this->reset()) return false;
 
   // Verify CC1101 is responding — known versions: 0x04, 0x14, 0x82 (per RadioLib)
   uint8_t partnum = this->read_status(CC1101_PARTNUM);
@@ -54,18 +91,34 @@ bool CC1101Driver::init() {
     return false;
   }
 
-  this->init_registers();
-  return true;
+  return this->init_registers();
 }
 
-void CC1101Driver::reset() {
-  // Software reset — we can't read the MISO pin directly.
-  this->enable();
-  this->write_byte(CC1101_SRES);
-  delay_microseconds_safe(50);
-  this->write_byte(CC1101_SIDLE);
-  delay_microseconds_safe(50);
-  this->disable();
+bool CC1101Driver::reset() {
+  this->probing_ = false;
+  {
+    SpiTransaction txn(this);
+    if (!txn) {
+      ESP_LOGE(TAG, "SO not ready before SRES");
+      return false;
+    }
+    const uint8_t status = this->transfer_byte(CC1101_SRES);
+    esp_rom_delay_us(2);
+    if ((status & 0x80) || !this->wait_ready_()) {
+      ESP_LOGE(TAG, "SRES failed status=%02x", status);
+      return false;
+    }
+  }
+  delay_microseconds_safe(15);
+  // A low SO alone could also be a disconnected or shorted pin.
+  const auto marc = this->read_status_reliable_(CC1101_MARCSTATE);
+  const auto iocfg0 = this->read_reg(CC1101_IOCFG0);
+  if (marc != CC1101_MARCSTATE_IDLE || iocfg0 != 0x3f) {
+    ESP_LOGE(TAG, "SRES verification failed MARCSTATE=%02x IOCFG0=%02x", marc, iocfg0);
+    return false;
+  }
+  this->resets_ok_++;
+  return true;
 }
 
 bool CC1101Driver::load_and_transmit(const uint8_t *pkt_buf, size_t len) {
@@ -139,7 +192,7 @@ size_t CC1101Driver::read_fifo(uint8_t *buf, size_t max_len) {
     this->last_radio_check_ms_ = millis() - packet::timing::RADIO_WATCHDOG_INTERVAL;
     return 0;
   }
-  if (bytes) this->read_buf(CC1101_RXFIFO, buf, bytes);
+  if (bytes && !this->read_buf(CC1101_RXFIFO, buf, bytes)) return 0;
   return bytes;
 }
 
@@ -221,8 +274,7 @@ void CC1101Driver::recover() {
   const uint8_t marc = this->read_status_reliable_(CC1101_MARCSTATE);
   bool ok;
   if (!rx_only && marc == CC1101_MARCSTATE_IDLE) {
-    (void) this->write_cmd(CC1101_SRX);
-    ok = this->wait_rx();
+    ok = this->write_cmd(CC1101_SRX) && this->wait_rx();
   } else {
     ok = this->flush_and_rx(!rx_only);
   }
@@ -236,14 +288,16 @@ void CC1101Driver::recover() {
   this->watchdog_pending_ = false;
 }
 
-void CC1101Driver::inspect_config_() {
+bool CC1101Driver::inspect_config_() {
+  bool valid = true;
   const uint8_t expected[][2] = {
       {CC1101_IOCFG0, 0x06}, {CC1101_PKTCTRL1, 0x8c}, {CC1101_PKTCTRL0, 0x45},
       {CC1101_MDMCFG1, 0x52}, {CC1101_MCSM0, 0x18}, {CC1101_MCSM1, 0x3f},
       {CC1101_FREQ2, this->freq2_}, {CC1101_FREQ1, this->freq1_}, {CC1101_FREQ0, this->freq0_}};
   for (const auto &reg : expected) {
     const auto value = this->read_reg(reg[0]);
-    if (value != reg[1] && this->read_reg(reg[0]) == value) {
+    if (value != reg[1] && this->read_reg(reg[0]) != reg[1]) {
+      valid = false;
       this->config_errors_++;
       ESP_LOGW(TAG, "Register %02x expected=%02x actual=%02x", reg[0], reg[1], value);
     }
@@ -251,11 +305,16 @@ void CC1101Driver::inspect_config_() {
   const auto cal = this->read_reg(CC1101_FSCAL1);
   ESP_LOGD(TAG, "FSCAL1=%02x", cal);
   if ((cal & 0x3f) == 0x3f) ESP_LOGW(TAG, "Check PLL calibration FSCAL1=%02x", cal);
+  return valid;
 }
 
 void CC1101Driver::log_diagnostics() const {
-  ESP_LOGI(TAG, "DIAG_PRE_RESET MARCSTATE=%02x RXBYTES=%02x TXBYTES=%02x PKTSTATUS=%02x",
-           this->boot_marc_, this->boot_rx_, this->boot_tx_, this->boot_pkt_);
+  ESP_LOGI(TAG, "DIAG_SPI cold=%d reset_ok=%u ready_timeouts=%u", this->cold_start_,
+           unsigned(this->resets_ok_.load()), unsigned(this->ready_timeouts_.load()));
+  if (!this->cold_start_) {
+    ESP_LOGI(TAG, "DIAG_PRE_RESET MARCSTATE=%02x RXBYTES=%02x TXBYTES=%02x PKTSTATUS=%02x",
+             this->boot_marc_, this->boot_rx_, this->boot_tx_, this->boot_pkt_);
+  }
   ESP_LOGI(TAG, "DIAG_CC1101 overflow=%u hidden=%u rescheduled=%u recovered=%u failed=%u reg_errors=%u tx_irq=%u tx_fallback=%u",
            unsigned(this->overflow_count()), unsigned(this->hidden_overflows_.load()), unsigned(this->orphan_drains_.load()),
            unsigned(this->watchdog_count()), unsigned(this->rx_failures_.load()), unsigned(this->config_errors_.load()),
@@ -266,8 +325,7 @@ void CC1101Driver::set_frequency_regs(uint8_t f2, uint8_t f1, uint8_t f0) {
   this->freq2_ = f2;
   this->freq1_ = f1;
   this->freq0_ = f0;
-  this->reset();
-  this->init_registers();
+  if (!this->reinitialize_()) return;
   ESP_LOGI(TAG, "CC1101 re-initialised: freq2=0x%02x freq1=0x%02x freq0=0x%02x", f2, f1, f0);
 }
 
@@ -297,7 +355,7 @@ bool CC1101Driver::verify_spi_write_() {
   // 0x08 uses only bits [4:0] — the writable portion of FSCTRL1.
   // This doubles as early initialization — init_registers() writes the same value.
   static constexpr uint8_t FSCTRL1_VALUE = 0x08;
-  (void) this->write_reg(CC1101_FSCTRL1, FSCTRL1_VALUE);
+  if (!this->write_reg(CC1101_FSCTRL1, FSCTRL1_VALUE)) return false;
   bool ok = false;
   uint8_t readback = this->read_reg(CC1101_FSCTRL1, &ok);
   if (!ok || readback != FSCTRL1_VALUE) {
@@ -310,53 +368,60 @@ bool CC1101Driver::verify_spi_write_() {
 
 // ─── Register Initialization ──────────────────────────────────────────────
 
-void CC1101Driver::init_registers() {
-  // PA table: +10 dBm output power for all 8 power levels
+bool CC1101Driver::reinitialize_() {
+  // The GDO0 reset default is a clock output. Mask it until packet mode
+  // has been restored. Initial boot attaches the ISR only after init().
+#ifdef USE_ESP32
+  const auto pin = static_cast<gpio_num_t>(this->irq_pin_->get_pin());
+  gpio_intr_disable(pin);
+#endif
+  const bool ok = this->reset() && this->init_registers();
+  if (!ok) {
+    ESP_LOGE(TAG, "Radio reinitialization failed");
+    this->failed_ = true;
+    return false;
+  }
+  if (this->rx_ready_) this->rx_ready_->store(false);
+  if (this->tx_done_) this->tx_done_->store(false);
+  this->RadioDriver::mode_.store(RadioMode::RX);
+#ifdef USE_ESP32
+  gpio_intr_enable(pin);
+#endif
+  return true;
+}
+
+bool CC1101Driver::init_registers() {
+  // Retain the existing PA setting for all eight entries.
   uint8_t patable_data[] = {0xc0, 0xc0, 0xc0, 0xc0, 0xc0, 0xc0, 0xc0, 0xc0};
 
-  // CC1101 register configuration for Elero protocol (868 MHz, 2-FSK, 9.6 kBaud).
+  // Elero profile (2-FSK, 38.4 kBaud with a 26 MHz crystal).
   // Values derived from TI SmartRF Studio and Elero protocol reverse-engineering.
   // Reference: https://github.com/QuadCorei8085/elero_protocol
-  (void) this->write_reg(CC1101_FSCTRL1, 0x08);
-  (void) this->write_reg(CC1101_FSCTRL0, 0x00);
-  (void) this->write_reg(CC1101_FREQ2, this->freq2_);
-  (void) this->write_reg(CC1101_FREQ1, this->freq1_);
-  (void) this->write_reg(CC1101_FREQ0, this->freq0_);
-  (void) this->write_reg(CC1101_MDMCFG4, 0x7B);
-  (void) this->write_reg(CC1101_MDMCFG3, 0x83);
-  (void) this->write_reg(CC1101_MDMCFG2, 0x13);
-  (void) this->write_reg(CC1101_MDMCFG1, 0x52);
-  (void) this->write_reg(CC1101_MDMCFG0, 0xF8);
-  (void) this->write_reg(CC1101_CHANNR, 0x00);
-  (void) this->write_reg(CC1101_DEVIATN, 0x43);
-  (void) this->write_reg(CC1101_FREND1, 0xB6);
-  (void) this->write_reg(CC1101_FREND0, 0x10);
-  (void) this->write_reg(CC1101_MCSM0, 0x18);
-  (void) this->write_reg(CC1101_MCSM1, 0x3F);
-  (void) this->write_reg(CC1101_FOCCFG, 0x1D);
-  (void) this->write_reg(CC1101_BSCFG, 0x1F);
-  (void) this->write_reg(CC1101_AGCCTRL2, 0xC7);
-  (void) this->write_reg(CC1101_AGCCTRL1, 0x00);
-  (void) this->write_reg(CC1101_AGCCTRL0, 0xB2);
-  (void) this->write_reg(CC1101_FSCAL3, 0xEA);
-  (void) this->write_reg(CC1101_FSCAL2, 0x2A);
-  (void) this->write_reg(CC1101_FSCAL1, 0x00);
-  (void) this->write_reg(CC1101_FSCAL0, 0x1F);
-  (void) this->write_reg(CC1101_FSTEST, 0x59);
-  (void) this->write_reg(CC1101_TEST2, 0x81);
-  (void) this->write_reg(CC1101_TEST1, 0x35);
-  (void) this->write_reg(CC1101_TEST0, 0x09);
-  (void) this->write_reg(CC1101_IOCFG0, 0x06);
-  (void) this->write_reg(CC1101_PKTCTRL1, 0x8C);
-  (void) this->write_reg(CC1101_PKTCTRL0, 0x45);
-  (void) this->write_reg(CC1101_ADDR, 0x00);
-  (void) this->write_reg(CC1101_PKTLEN, 0x3C);
-  (void) this->write_reg(CC1101_SYNC1, 0xD3);
-  (void) this->write_reg(CC1101_SYNC0, 0x91);
-  (void) this->write_burst(CC1101_PATABLE, patable_data, 8);
-
-  (void) this->write_cmd(CC1101_SRX);
-  (void) this->wait_rx();
+  const uint8_t config[][2] = {
+      {CC1101_FSCTRL1, 0x08}, {CC1101_FSCTRL0, 0x00}, {CC1101_FREQ2, this->freq2_},
+      {CC1101_FREQ1, this->freq1_}, {CC1101_FREQ0, this->freq0_}, {CC1101_MDMCFG4, 0x7B},
+      {CC1101_MDMCFG3, 0x83}, {CC1101_MDMCFG2, 0x13}, {CC1101_MDMCFG1, 0x52},
+      {CC1101_MDMCFG0, 0xF8}, {CC1101_CHANNR, 0x00}, {CC1101_DEVIATN, 0x43},
+      {CC1101_FREND1, 0xB6}, {CC1101_FREND0, 0x10}, {CC1101_MCSM0, 0x18},
+      {CC1101_MCSM1, 0x3F}, {CC1101_FOCCFG, 0x1D}, {CC1101_BSCFG, 0x1F},
+      {CC1101_AGCCTRL2, 0xC7}, {CC1101_AGCCTRL1, 0x00}, {CC1101_AGCCTRL0, 0xB2},
+      {CC1101_FSCAL3, 0xEA}, {CC1101_FSCAL2, 0x2A}, {CC1101_FSCAL1, 0x00},
+      {CC1101_FSCAL0, 0x1F}, {CC1101_FSTEST, 0x59}, {CC1101_TEST2, 0x81},
+      {CC1101_TEST1, 0x35}, {CC1101_TEST0, 0x09}, {CC1101_IOCFG0, 0x06},
+      {CC1101_PKTCTRL1, 0x8C}, {CC1101_PKTCTRL0, 0x45}, {CC1101_ADDR, 0x00},
+      {CC1101_PKTLEN, 0x3C}, {CC1101_SYNC1, 0xD3}, {CC1101_SYNC0, 0x91},
+  };
+  for (const auto &reg : config) {
+    if (!this->write_reg(reg[0], reg[1])) return false;
+  }
+  if (!this->write_burst(CC1101_PATABLE, patable_data, 8)) return false;
+  uint8_t pa[8];
+  if (!this->read_buf(CC1101_PATABLE, pa, sizeof(pa)) || memcmp(pa, patable_data, sizeof(pa)) != 0) {
+    ESP_LOGE(TAG, "PATABLE readback failed");
+    return false;
+  }
+  if (!this->inspect_config_()) return false;
+  return this->write_cmd(CC1101_SRX) && this->wait_rx();
 }
 
 // ─── TX State Machine ─────────────────────────────────────────────────────
@@ -377,7 +442,7 @@ bool CC1101Driver::enter_idle_() {
 
 bool CC1101Driver::tx_prepare_for_fsm() {
   if (!this->enter_idle_()) return false;
-  (void) this->write_cmd(CC1101_SFTX);
+  if (!this->write_cmd(CC1101_SFTX)) return false;
   esp_rom_delay_us(100);
 
   if (!this->write_burst(CC1101_TXFIFO, this->tx_buf_, static_cast<uint8_t>(this->tx_len_))) {
@@ -389,8 +454,7 @@ bool CC1101Driver::tx_prepare_for_fsm() {
     this->tx_done_->store(false, std::memory_order_release);
   }
 
-  (void) this->write_cmd(CC1101_STX);
-  return true;
+  return this->write_cmd(CC1101_STX);
 }
 
 Cc1101TxPhaseResult CC1101Driver::tx_wait_started_for_fsm() {
@@ -554,8 +618,7 @@ void CC1101Driver::tx_recover_for_fsm() {
     ++this->resets_in_window_;
     ESP_LOGE(TAG, "recover: reset (%d/%d in window, MARCSTATE=0x%02x)",
              this->resets_in_window_, RESETS_BEFORE_FAILED, marc);
-    this->reset();
-    this->init_registers();
+    this->reinitialize_();
 
     // Level 3: Mark failed if resets keep happening
     if (this->resets_in_window_ >= RESETS_BEFORE_FAILED) {
@@ -581,17 +644,15 @@ bool CC1101Driver::flush_and_rx(bool flush_tx) {
   }
 
   // 3. Leave TX untouched for RX-only faults.
-  (void) this->write_cmd(CC1101_SFRX);
-  if (flush_tx) (void) this->write_cmd(CC1101_SFTX);
+  const bool rx_flushed = this->write_cmd(CC1101_SFRX);
+  const bool tx_flushed = !flush_tx || this->write_cmd(CC1101_SFTX);
   const uint8_t remaining = this->read_status_reliable_(CC1101_RXBYTES);
   if (remaining) ESP_LOGW(TAG, "SFRX verification failed RXBYTES=%02x", remaining);
 
   // 4. Switch software routing back to RX before re-enabling hardware RX.
   // This avoids misrouting a fast post-recovery packet to tx_done_.
   this->RadioDriver::mode_.store(RadioMode::RX, std::memory_order_release);
-  (void) this->write_cmd(CC1101_SRX);
-
-  return this->wait_rx() && remaining == 0;
+  return this->write_cmd(CC1101_SRX) && this->wait_rx() && rx_flushed && tx_flushed && remaining == 0;
 }
 
 // ─── SPI Communication ───────────────────────────────────────────────────
@@ -600,6 +661,7 @@ bool CC1101Driver::write_reg(uint8_t addr, uint8_t data) {
   uint8_t status;
   {
     SpiTransaction txn(this);
+    if (!txn) return false;
     status = this->transfer_byte(addr);
     this->write_byte(data);
   }  // CS released here
@@ -616,6 +678,7 @@ bool CC1101Driver::write_burst(uint8_t addr, uint8_t *data, uint8_t len) {
   uint8_t status;
   {
     SpiTransaction txn(this);
+    if (!txn) return false;
     status = this->transfer_byte(addr | CC1101_WRITE_BURST);
     for (int i = 0; i < len; ++i) {
       this->write_byte(data[i]);
@@ -634,6 +697,7 @@ bool CC1101Driver::write_cmd(uint8_t cmd) {
   uint8_t status;
   {
     SpiTransaction txn(this);
+    if (!txn) return false;
     status = this->transfer_byte(cmd);
   }  // CS released here
   delay_microseconds_safe(15);
@@ -647,14 +711,14 @@ bool CC1101Driver::write_cmd(uint8_t cmd) {
 
 bool CC1101Driver::wait_rx() {
   ESP_LOGVV(TAG, "wait_rx");
-  uint8_t timeout = 200;
-  while ((this->read_status(CC1101_MARCSTATE) != CC1101_MARCSTATE_RX) && (--timeout != 0)) {
+  uint8_t marc = 0;
+  for (unsigned attempt = 0; attempt < 200; ++attempt) {
+    marc = this->read_status_reliable_(CC1101_MARCSTATE);
+    if (marc == CC1101_MARCSTATE_RX) return true;
+    if (marc == 0xff) break;
     delay_microseconds_safe(200);
   }
-
-  if (timeout > 0)
-    return true;
-  ESP_LOGE(TAG, "Timed out waiting for RX: 0x%02x", this->read_status(CC1101_MARCSTATE));
+  ESP_LOGE(TAG, "Failed waiting for RX: MARCSTATE=0x%02x", marc);
   return false;
 }
 
@@ -667,6 +731,10 @@ uint8_t CC1101Driver::read_reg(uint8_t addr, bool *ok) {
   uint8_t data;
   {
     SpiTransaction txn(this);
+    if (!txn) {
+      if (ok) *ok = false;
+      return 0xff;
+    }
     status = this->transfer_byte(addr | CC1101_READ_SINGLE);
     data = this->read_byte();
   }  // CS released here
@@ -687,6 +755,7 @@ uint8_t CC1101Driver::read_status(uint8_t addr) {
   uint8_t data;
   {
     SpiTransaction txn(this);
+    if (!txn) return 0xff;
     this->write_byte(addr | CC1101_READ_BURST);
     data = this->read_byte();
   }  // CS released here
@@ -706,15 +775,17 @@ uint8_t CC1101Driver::read_status_reliable_(uint8_t addr) {
   return a == b ? a : 0xff;
 }
 
-void CC1101Driver::read_buf(uint8_t addr, uint8_t *buf, uint8_t len) {
+bool CC1101Driver::read_buf(uint8_t addr, uint8_t *buf, uint8_t len) {
   {
     SpiTransaction txn(this);
+    if (!txn) return false;
     this->write_byte(addr | CC1101_READ_BURST);
     for (uint8_t i = 0; i < len; ++i) {
       buf[i] = this->read_byte();
     }
   }  // CS released here
   delay_microseconds_safe(15);
+  return true;
 }
 
 }  // namespace elero

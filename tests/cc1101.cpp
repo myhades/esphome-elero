@@ -7,11 +7,13 @@ using Health = RadioHealth;
 
 struct Fixture : CC1101Driver {
   std::atomic<bool> ready{false}, done{false};
-  InternalGPIOPin pin;
+  InternalGPIOPin pin, clk, si, miso;
   uint8_t buf[65]{};
 
   Fixture(uint8_t bytes, bool high) {
     now_ms = 10000;
+    so = &miso;
+    prepare_spi(&clk, &si, &miso);
     set_irq_flags(&ready, &done);
     set_irq_pin(&pin);
     reg[CC1101_MARCSTATE] = CC1101_MARCSTATE_RX;
@@ -27,6 +29,34 @@ struct Fixture : CC1101Driver {
 };
 
 int main() {
+  {
+    elapsed_us = 0;
+    Fixture f(0, false);
+    assert((f.cs.levels == std::vector<bool>{true, true, false, true}));
+    assert((f.clk.levels == std::vector<bool>{true, false}));
+    assert(!f.si.high && elapsed_us >= 80);
+    f.miso.busy_reads = 3;
+    f.busy_after_reset = 5;
+    assert(f.init() && !f.selected && !f.miso.busy_reads);
+    assert((f.commands == std::vector<uint8_t>{CC1101_SRES, CC1101_SRX}));
+    assert(f.reg[CC1101_IOCFG0] == 6 && f.reg[CC1101_MARCSTATE] == CC1101_MARCSTATE_RX);
+    f.miso.high = true;
+    assert(!f.tx_prepare_for_fsm() && !f.selected && f.commands.size() == 2);
+    f.miso.high = false;
+    f.set_frequency_regs(0x21, 0x71, 0x7a);
+    assert(!f.failed() && f.reg[CC1101_MARCSTATE] == CC1101_MARCSTATE_RX);
+  }
+  for (int fault = 0; fault < 5; ++fault) {
+    Fixture f(0, false);
+    f.miso.high = fault == 0;
+    f.busy_after_reset = fault == 1 ? 2000 : 0;
+    f.fail_sres = fault == 2;
+    f.bad_pa = fault == 3;
+    f.fail_rx = fault == 4;
+    assert(!f.init() && !f.selected);
+    if (fault == 0) assert(f.commands.empty());
+    if (fault == 1) assert(f.commands.size() == 1);
+  }
   {
     Fixture f(0, false);
     assert(f.tick() == Health::OK);

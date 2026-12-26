@@ -28,11 +28,13 @@ class SpiTransaction {
  public:
   explicit SpiTransaction(CC1101Driver *driver);
   ~SpiTransaction();
+  explicit operator bool() const { return ready_; }
   SpiTransaction(const SpiTransaction &) = delete;
   SpiTransaction &operator=(const SpiTransaction &) = delete;
 
  private:
   CC1101Driver *driver_;
+  bool ready_;
 };
 
 
@@ -50,7 +52,8 @@ class CC1101Driver : public RadioDriver,
   // ── RadioDriver interface ──────────────────────────────────────────────────
 
   bool init() override;
-  void reset() override;
+  bool reset() override;
+  void prepare_spi(InternalGPIOPin *clk, InternalGPIOPin *si, InternalGPIOPin *so);
 
   bool load_and_transmit(const uint8_t *pkt_buf, size_t len) override;
   TxPollResult poll_tx() override;
@@ -104,7 +107,7 @@ class CC1101Driver : public RadioDriver,
   [[nodiscard]] uint8_t read_reg(uint8_t addr, bool *ok = nullptr);
   [[nodiscard]] uint8_t read_status(uint8_t addr);
   uint8_t read_status_reliable_(uint8_t addr);
-  void read_buf(uint8_t addr, uint8_t *buf, uint8_t len);
+  bool read_buf(uint8_t addr, uint8_t *buf, uint8_t len);
 
   // ── Boot diagnostics ────────────────────────────────────────────────────────
 
@@ -116,9 +119,13 @@ class CC1101Driver : public RadioDriver,
   bool enter_idle_();
   bool flush_and_rx(bool flush_tx = true);
   bool gdo_high_() const;
-  void inspect_config_();
-  void init_registers();
-  void check_radio_health_();
+  bool inspect_config_();
+  bool reinitialize_();
+  bool init_registers();
+  bool wait_ready_();
+  InternalGPIOPin *so_{nullptr};
+  bool cold_start_{true};
+  std::atomic<uint32_t> ready_timeouts_{0}, resets_ok_{0};
 
 
   // ── TX state machine ───────────────────────────────────────────────────────
