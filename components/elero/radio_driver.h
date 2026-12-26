@@ -112,6 +112,9 @@ class RadioDriver {
   /// Only call when TX is idle. Internally throttled to every 5 seconds.
   virtual RadioHealth check_health() = 0;
 
+  /// Remaining time to next mandatory check, including any pending fault probe.
+  virtual uint32_t next_health_ms(uint32_t now) const = 0;
+
   /// Recover from a bad state (flush FIFOs, re-enter RX, or full reset).
   virtual void recover() = 0;
 

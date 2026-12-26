@@ -11,7 +11,7 @@ struct Fixture : CC1101Driver {
   uint8_t buf[65]{};
 
   Fixture(uint8_t bytes, bool high) {
-    now_ms = 5000;
+    now_ms = 10000;
     set_irq_flags(&ready, &done);
     set_irq_pin(&pin);
     reg[CC1101_MARCSTATE] = CC1101_MARCSTATE_RX;
@@ -27,21 +27,38 @@ struct Fixture : CC1101Driver {
 };
 
 int main() {
+  {
+    Fixture f(0, false);
+    assert(f.tick() == Health::OK);
+    assert(f.next_health_ms(now_ms) == 10000);
+    // Earlier wakeups (e.g. task watchdog feeds) must not slide the deadline.
+    for (uint32_t left : {7500u, 5000u, 2500u}) {
+      assert(f.tick(2500) == Health::OK);
+      assert(f.next_health_ms(now_ms) == left);
+    }
+    f.reg[CC1101_RXBYTES] = 33;
+    assert(f.tick(2499) == Health::OK && !f.ready);
+    assert(f.next_health_ms(now_ms) == 1);
+    assert(f.tick(1) == Health::OK && f.ready);
+    assert(f.next_health_ms(now_ms) == 10000);
+  }
   // SWRZ020E: 66 and 67 incoming bytes produce the same observable registers.
-  for (uint32_t start : {5000u, 0xfffffff0u}) {
+  for (uint32_t start : {10000u, 0xfffffff0u}) {
     Fixture f(0x41, true);
     now_ms = start;
     assert(f.tick() == Health::OK && !f.ready);
+    assert(f.next_health_ms(now_ms) == 50);
     assert(f.tick(49) == Health::OK && f.commands.empty());
+    assert(f.next_health_ms(now_ms) == 1);
     assert(f.tick(1) == Health::FIFO_OVERFLOW);
     f.recover();
     assert((f.commands == std::vector<uint8_t>{CC1101_SIDLE, CC1101_SFRX, CC1101_SRX}));
     assert(f.overflow_count() == 1 && f.watchdog_count() == 1);
     f.pin.high = false;
     f.reg[CC1101_PKTSTATUS] = 0;
-    assert(f.tick(5000) == Health::OK && !f.ready);
+    assert(f.tick(10000) == Health::OK && !f.ready);
     f.reg[CC1101_RXBYTES] = 33;
-    assert(f.tick(5000) == Health::OK && f.has_data());
+    assert(f.tick(10000) == Health::OK && f.has_data());
     assert(f.read_fifo(f.buf, sizeof f.buf) == 33);
     assert(f.commands.size() == 3);
   }

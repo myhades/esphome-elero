@@ -82,6 +82,7 @@ inline RfPacketInfo tx_diagnostic(const EleroCommand &cmd, const uint8_t *raw,
 struct RfTaskRequest {
   enum class Type : uint8_t { TX, REINIT_FREQ } type;
   uint32_t diagnostic_epoch{0};
+  uint32_t queued_us{0};
   TxClient *client{nullptr};  ///< TX: completion callback target (stable ptr on Device)
   union {
     EleroCommand cmd;                            ///< TX: command to transmit
@@ -232,6 +233,7 @@ class Elero : public Component {
   std::atomic<uint32_t> stat_tx_recover_{0};
   std::atomic<uint32_t> stat_rx_drops_{0};
   std::atomic<uint32_t> max_rf_gap_ms_{0};
+  std::atomic<uint32_t> max_queue_us_{0}, idle_timeouts_{0}, idle_notifies_{0};
   std::atomic<uint32_t> stat_tx_attempts_{0};
   std::atomic<uint32_t> stat_tx_completed_{0};
   std::atomic<uint32_t> stat_tx_cancelled_{0};
@@ -271,6 +273,7 @@ class Elero : public Component {
 
   // ─── FreeRTOS IPC (cross-core communication) ──────────────────────────────
 #ifdef USE_ESP32
+  bool enqueue_rf_(RfTaskRequest &req);
   TaskHandle_t rf_task_handle_{nullptr};
   QueueHandle_t rx_queue_handle_{nullptr};       ///< RF task -> main loop: RfPacketInfo
   QueueHandle_t tx_queue_handle_{nullptr};       ///< Main loop -> RF task: RfTaskRequest

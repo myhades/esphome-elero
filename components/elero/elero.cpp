@@ -158,7 +158,7 @@ void IRAM_ATTR Elero::interrupt(Elero *arg) {
   }
 
 #ifdef USE_ESP32
-  // Wake RF task immediately (bypasses 1ms sleep)
+  // Wake even when the RF task is blocked on a long idle deadline.
   if (arg->rf_task_handle_ != nullptr) {
     BaseType_t woken = pdFALSE;
     vTaskNotifyGiveFromISR(arg->rf_task_handle_, &woken);
@@ -257,18 +257,21 @@ void Elero::setup() {
     this->mark_failed();
     return;
   }
-  esp_task_wdt_add(this->rf_task_handle_);
-  ESP_LOGI(TAG, "RF task started on Core 0 (priority 5, stack 4096, WDT registered)");
+  ESP_LOGI(TAG, "RF task started on Core 0 (priority 5, stack 4096)");
 #endif
 }
 
 // ─── RF Task: Core 0 dedicated radio controller ─────────────────────────────
 // Owns all SPI access after setup(). Communicates with main loop via FreeRTOS
-// queues only. Woken by GDO0 ISR notification or 1ms timeout.
+// queues. Notifications are wakeups only; flags and queues retain the work.
 #ifdef USE_ESP32
 void Elero::rf_task_func_(void *arg) {
   auto *self = static_cast<Elero *>(arg);
   uint32_t last_stack_check_ms = 0;
+  // Register before the first feed, even if this task preempts setup().
+  const bool watched = esp_task_wdt_add(nullptr) == ESP_OK;
+  if (!watched) ESP_LOGW(TAG_RF, "RF task watchdog registration failed");
+  constexpr uint32_t FEED_MS = CONFIG_ESP_TASK_WDT_TIMEOUT_S * 500U;
   uint32_t previous_loop_ms = millis();
   bool tx_in_progress = false;
   EleroCommand diagnostic_command{};
@@ -278,7 +281,7 @@ void Elero::rf_task_func_(void *arg) {
     // Only feed watchdog and yield — the hub's loop() will see failed() and
     // can mark_failed() on the ESPHome component.
     if (self->driver_->failed()) {
-      esp_task_wdt_reset();
+      if (watched) esp_task_wdt_reset();
       ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(1000));
       continue;
     }
@@ -303,6 +306,9 @@ void Elero::rf_task_func_(void *arg) {
     if (!tx_in_progress) {
       RfTaskRequest req{};
       if (xQueueReceive(self->tx_queue_handle_, &req, 0) == pdPASS) {
+        const uint32_t queued_us = static_cast<uint32_t>(esp_timer_get_time()) - req.queued_us;
+        if (queued_us > self->max_queue_us_.load(std::memory_order_relaxed))
+          self->max_queue_us_.store(queued_us, std::memory_order_relaxed);
         const uint32_t epoch = self->diagnostic_epoch_.load();
         const unsigned mode = epoch & 3U;
         const bool allowed = req.diagnostic_epoch == epoch &&
@@ -396,7 +402,7 @@ void Elero::rf_task_func_(void *arg) {
     if (!tx_in_progress && uxQueueMessagesWaiting(self->tx_queue_handle_) == 0)
       self->diagnostic_applied_epoch_.store(self->diagnostic_epoch_.load());
 
-    // 4. Radio health check (only when idle, throttled internally to every 5s)
+    // 4. Radio health check (only when idle, including short fault probes)
     if (!tx_in_progress) {
       auto health = self->driver_->check_health();
       switch (health) {
@@ -418,14 +424,32 @@ void Elero::rf_task_func_(void *arg) {
                static_cast<unsigned>(uxTaskGetStackHighWaterMark(nullptr) * sizeof(StackType_t)));
     }
 
-    // 6. Feed task watchdog (registered in setup)
-    esp_task_wdt_reset();
+    if (watched) esp_task_wdt_reset();
 
-    // 7. Yield — sleep until ISR notification or 1ms timeout
-    //    This ensures Core 0 IDLE task runs (prevents TWDT) while keeping
-    //    the RF task responsive to both RX interrupts and TX requests.
-    ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(1));
+    // A watchdog drain can synthesize RX work without an ISR. Notifications can
+    // also coalesce while a previous TX is active. Never park with work pending.
+    if (!tx_in_progress && self->driver_->has_data()) continue;
+    const bool active = tx_in_progress || uxQueueMessagesWaiting(self->tx_queue_handle_) != 0;
+    const uint32_t before = millis();
+    const uint32_t wait_ms = active ? 1U : std::min(FEED_MS, self->driver_->next_health_ms(before));
+    if (wait_ms == 0) continue;
+    // A notify between the queue check and this call remains pending in FreeRTOS.
+    const auto notified = ulTaskNotifyTake(pdTRUE, std::max<TickType_t>(1, pdMS_TO_TICKS(wait_ms)));
+    if (!active) {
+      // Exclude deliberate idle time, but retain late wakeups in the gap metric.
+      previous_loop_ms += std::min(wait_ms, uint32_t(millis() - before));
+      auto &counter = notified ? self->idle_notifies_ : self->idle_timeouts_;
+      counter.fetch_add(1, std::memory_order_relaxed);
+    }
   }
+}
+
+bool Elero::enqueue_rf_(RfTaskRequest &req) {
+  if (!this->rf_task_handle_) return false;
+  req.queued_us = static_cast<uint32_t>(esp_timer_get_time());
+  if (xQueueSend(this->tx_queue_handle_, &req, 0) != pdPASS) return false;
+  xTaskNotifyGive(this->rf_task_handle_);
+  return true;
 }
 #endif
 
@@ -440,7 +464,7 @@ void Elero::reinit_frequency(uint8_t freq2, uint8_t freq1, uint8_t freq0) {
   req.type = RfTaskRequest::Type::REINIT_FREQ;
   req.diagnostic_epoch = this->diagnostic_epoch_.load();
   req.freq = {freq2, freq1, freq0};
-  if (xQueueSend(this->tx_queue_handle_, &req, 0) != pdPASS) {
+  if (!this->enqueue_rf_(req)) {
     ESP_LOGW(TAG, "Frequency change failed: tx_queue full");
     return;
   }
@@ -504,7 +528,7 @@ bool Elero::request_tx(TxClient *client, const EleroCommand &cmd) {
   req.cmd = cmd;
   req.client = client;
   req.diagnostic_epoch = this->diagnostic_epoch_.load();
-  return xQueueSend(this->tx_queue_handle_, &req, 0) == pdPASS;
+  return this->enqueue_rf_(req);
 #else
   return false;
 #endif
@@ -654,6 +678,9 @@ bool Elero::set_diagnostic_mode(int mode) {
   }
   const uint32_t epoch = ((this->diagnostic_epoch_.load() & ~3U) + 4U) | static_cast<uint32_t>(mode);
   this->diagnostic_epoch_.store(epoch);
+#ifdef USE_ESP32
+  if (this->rf_task_handle_) xTaskNotifyGive(this->rf_task_handle_);
+#endif
   if (this->registry_ != nullptr) this->registry_->cancel_pending_for_diagnostics();
   ESP_LOGI(TAG_RF, "DIAG_REQUEST t=%lu mode=%d epoch=%lu; waiting for in-flight TX",
            static_cast<unsigned long>(millis()), mode, static_cast<unsigned long>(epoch >> 2));
@@ -661,7 +688,9 @@ bool Elero::set_diagnostic_mode(int mode) {
 }
 
 void Elero::log_diagnostics() const {
-  ESP_LOGI(TAG_RF, "DIAG_RF max_loop_gap_ms=%lu", static_cast<unsigned long>(this->max_rf_gap_ms_.load()));
+  ESP_LOGI(TAG_RF, "DIAG_RF max_gap_ms=%u max_queue_us=%u idle_notify=%u idle_timeout=%u",
+           unsigned(this->max_rf_gap_ms_.load()), unsigned(this->max_queue_us_.load()),
+           unsigned(this->idle_notifies_.load()), unsigned(this->idle_timeouts_.load()));
   if (this->driver_) this->driver_->log_diagnostics();
   ESP_LOGI(TAG_RF, "DIAG t=%lu mode=%d ready=%u epoch=%lu attempts=%lu completed=%lu cancelled=%lu",
            static_cast<unsigned long>(millis()), this->diagnostic_mode(), this->diagnostic_ready(),

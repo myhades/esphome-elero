@@ -60,6 +60,7 @@ class CC1101Driver : public RadioDriver,
   size_t read_fifo(uint8_t *buf, size_t max_len) override;
 
   RadioHealth check_health() override;
+  uint32_t next_health_ms(uint32_t now) const override;
   void recover() override;
 
   void set_frequency_regs(uint8_t f2, uint8_t f1, uint8_t f0) override;
@@ -146,6 +147,7 @@ class CC1101Driver : public RadioDriver,
 
   // ── Health check state ─────────────────────────────────────────────────────
 
+  uint8_t boot_marc_{}, boot_rx_{}, boot_tx_{}, boot_pkt_{};
   uint32_t last_radio_check_ms_{0};
   uint32_t last_config_check_ms_{0};
   uint32_t probe_ms_{0};

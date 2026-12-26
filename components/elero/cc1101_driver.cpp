@@ -27,6 +27,11 @@ SpiTransaction::~SpiTransaction() {
 
 bool CC1101Driver::init() {
   this->spi_setup();
+  // Best effort on warm boots. Never read the FIFO or write flash for this snapshot.
+  this->boot_marc_ = this->read_status_reliable_(CC1101_MARCSTATE);
+  this->boot_rx_ = this->read_status_reliable_(CC1101_RXBYTES);
+  this->boot_tx_ = this->read_status_reliable_(CC1101_TXBYTES);
+  this->boot_pkt_ = this->read_status(CC1101_PKTSTATUS);
   this->reset();
 
   // Wait for crystal oscillator to stabilize after reset (CC1101 datasheet: ~1ms typical)
@@ -138,6 +143,12 @@ size_t CC1101Driver::read_fifo(uint8_t *buf, size_t max_len) {
   return bytes;
 }
 
+uint32_t CC1101Driver::next_health_ms(uint32_t now) const {
+  const uint32_t interval = this->probing_ ? 50U : packet::timing::RADIO_WATCHDOG_INTERVAL;
+  const uint32_t elapsed = now - (this->probing_ ? this->probe_ms_ : this->last_radio_check_ms_);
+  return elapsed >= interval ? 0U : interval - elapsed;
+}
+
 RadioHealth CC1101Driver::check_health() {
   const uint32_t now = millis();
   if (this->mode() != RadioMode::RX || !this->tx_fsm_.is_idle()) return RadioHealth::OK;
@@ -145,9 +156,7 @@ RadioHealth CC1101Driver::check_health() {
     this->probing_ = false;
     this->last_radio_check_ms_ = now - packet::timing::RADIO_WATCHDOG_INTERVAL;
   }
-  if (this->probing_ ? now - this->probe_ms_ < 50
-                     : now - this->last_radio_check_ms_ < packet::timing::RADIO_WATCHDOG_INTERVAL)
-    return RadioHealth::OK;
+  if (this->next_health_ms(now) != 0) return RadioHealth::OK;
   this->last_radio_check_ms_ = now;
   const bool confirming = this->probing_;
   this->probing_ = false;
@@ -245,6 +254,8 @@ void CC1101Driver::inspect_config_() {
 }
 
 void CC1101Driver::log_diagnostics() const {
+  ESP_LOGI(TAG, "DIAG_PRE_RESET MARCSTATE=%02x RXBYTES=%02x TXBYTES=%02x PKTSTATUS=%02x",
+           this->boot_marc_, this->boot_rx_, this->boot_tx_, this->boot_pkt_);
   ESP_LOGI(TAG, "DIAG_CC1101 overflow=%u hidden=%u rescheduled=%u recovered=%u failed=%u reg_errors=%u tx_irq=%u tx_fallback=%u",
            unsigned(this->overflow_count()), unsigned(this->hidden_overflows_.load()), unsigned(this->orphan_drains_.load()),
            unsigned(this->watchdog_count()), unsigned(this->rx_failures_.load()), unsigned(this->config_errors_.load()),
