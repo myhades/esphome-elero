@@ -17,9 +17,15 @@ static const char *const TAG = "elero.cc1101";
 // SWRS061I, section 12. The radio crystal determines the on-air bit rate,
 // independently of ESP CPU frequency, SPI clock and FreeRTOS ticks.
 namespace {
+constexpr uint32_t XTAL_HZ = 26000000;
+constexpr uint8_t SYNC1 = 0xD3, SYNC0 = 0x91;
+constexpr uint8_t MDMCFG2 = 0x13;  // GFSK, 30/32 sync bits
+constexpr uint8_t MDMCFG1 = 0x52;  // 12-byte TX preamble
+constexpr uint8_t PKTCTRL1 = 0x8C; // PQT=4, CRC auto-flush, append status
+constexpr uint8_t FOCCFG = 0x1D;   // compensation range +/- channel bandwidth / 8
 constexpr uint8_t MDMCFG4 = 0x7B;
 constexpr uint8_t MDMCFG3 = 0x83;
-constexpr uint32_t BIT_RATE = (26000000ULL * (256 + MDMCFG3) << (MDMCFG4 & 0x0f)) >> 28;
+constexpr uint32_t BIT_RATE = (uint64_t(XTAL_HZ) * (256 + MDMCFG3) << (MDMCFG4 & 0x0f)) >> 28;
 constexpr uint8_t MAX_BODY = packet::MAX_PACKET_SIZE;
 static_assert(1 + MAX_BODY + packet::CC1101_APPEND_SIZE <= CC1101_FIFO_LENGTH);
 // GDO0 rises after sync. Allow length + body + CRC, rounded up, plus one ms
@@ -223,6 +229,16 @@ size_t CC1101Driver::read_fifo(uint8_t *buf, size_t max_len) {
   return bytes;
 }
 
+void CC1101Driver::read_rx_offset(int32_t &hz) {
+  // SWRS061I p.92 and SWRZ020E: signed FXTAL/2^14 steps. A new
+  // reception or disagreeing samples make attribution ambiguous.
+  uint8_t a, b;
+  if (this->has_data() || this->gdo_high_() ||
+      !this->read_buf(CC1101_FREQEST, &a, 1) || !this->read_buf(CC1101_FREQEST, &b, 1) ||
+      a != b || this->has_data() || this->gdo_high_()) return;
+  hz = static_cast<int8_t>(a) * int64_t(XTAL_HZ) / 16384;
+}
+
 uint32_t CC1101Driver::next_health_ms(uint32_t now) const {
   const uint32_t interval = this->probing_ ? 50U : packet::timing::RADIO_WATCHDOG_INTERVAL;
   const uint32_t elapsed = now - (this->probing_ ? this->probe_ms_ : this->last_radio_check_ms_);
@@ -321,9 +337,10 @@ void CC1101Driver::recover() {
 bool CC1101Driver::inspect_config_() {
   bool valid = true;
   const uint8_t expected[][2] = {
-      {CC1101_IOCFG0, 0x06}, {CC1101_PKTCTRL1, 0x8c}, {CC1101_PKTCTRL0, 0x45},
+      {CC1101_IOCFG0, 0x06}, {CC1101_PKTCTRL1, PKTCTRL1}, {CC1101_PKTCTRL0, 0x45},
       {CC1101_MDMCFG4, MDMCFG4}, {CC1101_MDMCFG3, MDMCFG3}, {CC1101_PKTLEN, MAX_BODY},
-      {CC1101_MDMCFG1, 0x52}, {CC1101_MCSM0, 0x18}, {CC1101_MCSM1, 0x3f},
+      {CC1101_SYNC1, SYNC1}, {CC1101_SYNC0, SYNC0}, {CC1101_MDMCFG2, MDMCFG2}, {CC1101_FOCCFG, FOCCFG},
+      {CC1101_MDMCFG1, MDMCFG1}, {CC1101_MCSM0, 0x18}, {CC1101_MCSM1, 0x3f},
       {CC1101_FREQ2, this->freq2_}, {CC1101_FREQ1, this->freq1_}, {CC1101_FREQ0, this->freq0_}};
   for (const auto &reg : expected) {
     const auto value = this->read_reg(reg[0]);
@@ -436,16 +453,16 @@ bool CC1101Driver::init_registers() {
   const uint8_t config[][2] = {
       {CC1101_FSCTRL1, 0x08}, {CC1101_FSCTRL0, 0x00}, {CC1101_FREQ2, this->freq2_},
       {CC1101_FREQ1, this->freq1_}, {CC1101_FREQ0, this->freq0_}, {CC1101_MDMCFG4, MDMCFG4},
-      {CC1101_MDMCFG3, MDMCFG3}, {CC1101_MDMCFG2, 0x13}, {CC1101_MDMCFG1, 0x52},
+      {CC1101_MDMCFG3, MDMCFG3}, {CC1101_MDMCFG2, MDMCFG2}, {CC1101_MDMCFG1, MDMCFG1},
       {CC1101_MDMCFG0, 0xF8}, {CC1101_CHANNR, 0x00}, {CC1101_DEVIATN, 0x43},
       {CC1101_FREND1, 0xB6}, {CC1101_FREND0, 0x10}, {CC1101_MCSM0, 0x18},
-      {CC1101_MCSM1, 0x3F}, {CC1101_FOCCFG, 0x1D}, {CC1101_BSCFG, 0x1F},
+      {CC1101_MCSM1, 0x3F}, {CC1101_FOCCFG, FOCCFG}, {CC1101_BSCFG, 0x1F},
       {CC1101_AGCCTRL2, 0xC7}, {CC1101_AGCCTRL1, 0x00}, {CC1101_AGCCTRL0, 0xB2},
       {CC1101_FSCAL3, 0xEA}, {CC1101_FSCAL2, 0x2A}, {CC1101_FSCAL1, 0x00},
       {CC1101_FSCAL0, 0x1F}, {CC1101_FSTEST, 0x59}, {CC1101_TEST2, 0x81},
       {CC1101_TEST1, 0x35}, {CC1101_TEST0, 0x09}, {CC1101_IOCFG0, 0x06},
-      {CC1101_PKTCTRL1, 0x8C}, {CC1101_PKTCTRL0, 0x45}, {CC1101_ADDR, 0x00},
-      {CC1101_PKTLEN, MAX_BODY}, {CC1101_SYNC1, 0xD3}, {CC1101_SYNC0, 0x91},
+      {CC1101_PKTCTRL1, PKTCTRL1}, {CC1101_PKTCTRL0, 0x45}, {CC1101_ADDR, 0x00},
+      {CC1101_PKTLEN, MAX_BODY}, {CC1101_SYNC1, SYNC1}, {CC1101_SYNC0, SYNC0},
   };
   for (const auto &reg : config) {
     if (!this->write_reg(reg[0], reg[1])) return false;

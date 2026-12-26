@@ -48,7 +48,6 @@ class CommandSender : public TxClient {
         }
 
         if (this->command_queue_.empty()) {
-          this->cancelled_ = false;
           this->state_ = State::IDLE;
           return;
         }
@@ -73,7 +72,8 @@ class CommandSender : public TxClient {
           }
         }
 
-        if (parent->request_tx(this, this->command_)) {
+        // The RF task owns repeat timing. Only submit unsent frames after a failure.
+        if (parent->request_tx(this, this->command_, this->command_queue_.front().packets - this->send_packets_)) {
           this->state_ = State::TX_PENDING;
           this->tx_start_time_ = now;
           ESP_LOGD(tag, "TX queued to radio for 0x%06x cmd=0x%02x, packet %d/%d",
@@ -86,11 +86,7 @@ class CommandSender : public TxClient {
 
       case State::TX_PENDING:
         if ((now - this->tx_start_time_) > TX_PENDING_TIMEOUT_MS) {
-          if (this->cancelled_) {
-            this->cancelled_ = false;
-            this->state_ = State::IDLE;
-            return;
-          }
+          this->cancel_pending();
           ESP_LOGW(tag, "TX_PENDING timeout for 0x%06x after %ums, treating as failure",
                    this->command_.dst_addr, TX_PENDING_TIMEOUT_MS);
           ++this->send_retries_;
@@ -115,16 +111,6 @@ class CommandSender : public TxClient {
       return;
     }
 
-    if (this->cancelled_) {
-      ESP_LOGD(this->log_tag_, "TX for 0x%06x completed but was cancelled, ignoring",
-               this->command_.dst_addr);
-      this->cancelled_ = false;
-      this->send_packets_ = 0;
-      this->send_retries_ = 0;
-      this->state_ = State::IDLE;
-      return;
-    }
-
     uint32_t now = get_time_provider().millis();
     this->last_tx_time_ = now;
 
@@ -139,9 +125,6 @@ class CommandSender : public TxClient {
         ESP_LOGD(this->log_tag_, "Command 0x%02x to 0x%06x RF burst complete (%d packets); motor acceptance unconfirmed",
                  this->command_.payload[4], this->command_.dst_addr, this->send_packets_);
         this->advance_queue_();
-      } else {
-        this->next_attempt_ms_ = now + packet::button::INTER_PACKET_MS;
-        this->state_ = State::WAIT_DELAY;
       }
     } else {
       ++this->send_retries_;
@@ -173,6 +156,7 @@ class CommandSender : public TxClient {
   [[nodiscard]] bool enqueue(uint8_t cmd_byte,
                              uint8_t packets = packet::button::PACKETS,
                              uint8_t type = packet::msg_type::BUTTON) {
+    if (!packets || packets > packet::button::PACKETS) return false;
     // Collapse consecutive duplicates (same cmd AND type)
     if (!this->command_queue_.empty() &&
         this->command_queue_.back().cmd == cmd_byte &&
@@ -190,6 +174,7 @@ class CommandSender : public TxClient {
 
   /// Snapshot explicit framing at enqueue time; later CHECKs cannot overwrite it.
   [[nodiscard]] bool enqueue_encoded(const EleroCommand &encoding, uint8_t packets) {
+    if (!packets || packets > packet::button::PACKETS) return false;
     if (this->command_queue_.size() >= packet::limits::MAX_COMMAND_QUEUE) {
       ESP_LOGW("elero.tx", "Command queue full, rejecting encoded command");
       return false;
@@ -203,23 +188,16 @@ class CommandSender : public TxClient {
 
   void clear_queue() {
     // STOP can interrupt a burst between frames or during retry backoff.
+    if (this->state_ == State::TX_PENDING) this->cancel_pending();
     // Once handed to the radio, that counter is spent even if the IRQ was lost.
-    if (!this->cancelled_ && (this->state_ == State::TX_PENDING || this->send_packets_ || this->send_retries_))
+    if (this->state_ == State::TX_PENDING || this->send_packets_ || this->send_retries_)
       this->increase_counter_();
     this->command_queue_ = std::queue<QueueEntry>{};
     this->send_packets_ = 0;
     this->send_retries_ = 0;
     this->last_tx_time_ = 0;
     this->next_attempt_ms_ = 0;
-
-    if (this->state_ == State::TX_PENDING) {
-      // Already-posted RF work cannot be retracted from the Core 0 TX queue.
-      // clear_queue() is therefore best-effort cancellation: the logical queue is
-      // cleared immediately and the eventual completion callback is ignored.
-      this->cancelled_ = true;
-    } else {
-      this->state_ = State::IDLE;
-    }
+    this->state_ = State::IDLE;
   }
 
   State state() const { return this->state_; }
@@ -275,7 +253,6 @@ class CommandSender : public TxClient {
   uint32_t tx_start_time_{0};
   uint8_t send_packets_{0};
   uint8_t send_retries_{0};
-  bool cancelled_{false};
   const char *log_tag_{"sender"};
 };
 

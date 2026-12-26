@@ -61,6 +61,7 @@ class CC1101Driver : public RadioDriver,
 
   bool has_data() override;
   bool defer_tx(uint32_t now) override;
+  void read_rx_offset(int32_t &hz) override;
   size_t read_fifo(uint8_t *buf, size_t max_len) override;
 
   RadioHealth check_health() override;

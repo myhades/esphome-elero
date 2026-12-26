@@ -37,10 +37,6 @@ void Elero::loop() {
   // behind slow RX/logging work on the main loop.
   TxResult result{};
   while (xQueueReceive(this->tx_done_queue_handle_, &result, 0) == pdPASS) {
-    if (result.cancelled) {
-      if (result.client != nullptr) result.client->on_tx_complete(false);
-      continue;
-    }
     if (result.success) {
       this->stat_tx_success_++;
     } else {
@@ -52,7 +48,7 @@ void Elero::loop() {
     if (this->registry_ != nullptr)
       this->registry_->on_rf_packet(result.packet, result.packet.timestamp_ms);
     if (result.client != nullptr) {
-      result.client->on_tx_complete(result.success);
+      result.client->complete_if_current(result.generation, result.success);
     }
   }
 
@@ -123,6 +119,10 @@ void Elero::decode_fifo_packets_(size_t fifo_count) {
     auto pkt = this->decode_packet(this->msg_rx_ + offset, total);
     if (pkt) {
 #ifdef USE_ESP32
+      // FREQEST is live, not part of the FIFO. Never assign one estimate to
+      // multiple packets, and avoid extra SPI traffic during normal operation.
+      if (this->diagnostic_mode() != 0 && total == fifo_count)
+        this->driver_->read_rx_offset(pkt->offset_hz);
       if (xQueueSend(this->rx_queue_handle_, &(*pkt), 0) != pdPASS) {
         ESP_LOGW(TAG, "RX queue full, dropping packet cnt=%d", pkt->cnt);
         this->stat_rx_drops_.fetch_add(1, std::memory_order_relaxed);
@@ -274,7 +274,19 @@ void Elero::rf_task_func_(void *arg) {
   constexpr uint32_t FEED_MS = CONFIG_ESP_TASK_WDT_TIMEOUT_S * 500U;
   uint32_t previous_loop_ms = millis();
   bool tx_in_progress = false;
-  EleroCommand diagnostic_command{};
+  RfTaskRequest req{};
+  packet::button::Burst burst{};
+  auto finish_frame = [&](bool success) {
+    const uint32_t done = millis();
+    tx_in_progress = false;
+    burst.finish_frame(success, done);
+    self->stat_tx_completed_.fetch_add(1, std::memory_order_relaxed);
+    TxResult result{req.client, success};
+    result.generation = req.generation;
+    result.packet = tx_diagnostic(req.cmd, self->msg_tx_, self->msg_tx_[0] + 1, success, done);
+    if (xQueueSend(self->tx_done_queue_handle_, &result, 0) != pdPASS)
+      ESP_LOGE(TAG_RF, "tx_done_queue full, dropping TX completion");
+  };
 
   for (;;) {
     // If driver signaled unrecoverable failure, stop all radio operations.
@@ -292,98 +304,47 @@ void Elero::rf_task_func_(void *arg) {
     if (gap > self->max_rf_gap_ms_.load(std::memory_order_relaxed))
       self->max_rf_gap_ms_.store(gap, std::memory_order_relaxed);
 
-    auto post_tx_done = [&](const TxResult &r) {
-      self->stat_tx_completed_.fetch_add(1, std::memory_order_relaxed);
-      TxResult completed = r;
-      completed.packet = tx_diagnostic(diagnostic_command, self->msg_tx_,
-                                      self->msg_tx_[0] + 1, r.success, millis());
-      if (xQueueSend(self->tx_done_queue_handle_, &completed, 0) != pdPASS) {
-        ESP_LOGE(TAG, "tx_done_queue full, dropping TX completion");
-      }
-    };
+    if (!tx_in_progress && !burst.remaining && xQueueReceive(self->tx_queue_handle_, &req, 0) == pdPASS) {
+      const uint32_t queued_us = static_cast<uint32_t>(esp_timer_get_time()) - req.queued_us;
+      if (queued_us > self->max_queue_us_.load(std::memory_order_relaxed))
+        self->max_queue_us_.store(queued_us, std::memory_order_relaxed);
+      burst = {req.packets, now, 0};
+    }
 
-    // Give completed frames and the current on-air frame a chance to drain before SIDLE.
-    if (!tx_in_progress && uxQueueMessagesWaiting(self->tx_queue_handle_) != 0 &&
-        !self->driver_->defer_tx(now)) {
-      RfTaskRequest req{};
-      if (xQueueReceive(self->tx_queue_handle_, &req, 0) == pdPASS) {
-        const uint32_t queued_us = static_cast<uint32_t>(esp_timer_get_time()) - req.queued_us;
-        if (queued_us > self->max_queue_us_.load(std::memory_order_relaxed))
-          self->max_queue_us_.store(queued_us, std::memory_order_relaxed);
-        const uint32_t epoch = self->diagnostic_epoch_.load();
-        const unsigned mode = epoch & 3U;
-        const bool allowed = req.diagnostic_epoch == epoch &&
-            (mode == 0 || (mode == 2 && req.type == RfTaskRequest::Type::TX && req.cmd.diagnostic));
-        if (!allowed) {
-          self->stat_tx_cancelled_.fetch_add(1, std::memory_order_relaxed);
-          // Preserve the sender's completion/cancellation contract. This result
-          // must never be logged as an actual transmission or motor response.
-          TxResult cancelled{req.client, false};
-          cancelled.cancelled = true;
-          if (xQueueSend(self->tx_done_queue_handle_, &cancelled, 0) != pdPASS)
-            ESP_LOGE(TAG_RF, "Diagnostic cancellation completion queue full");
+    // One immutable request owns all repeats. Recheck cancellation on every
+    // wakeup, including STOP or listen-only mode during the inter-frame gap.
+    if (!tx_in_progress && burst.remaining) {
+      const uint32_t epoch = self->diagnostic_epoch_.load();
+      const bool current = !req.client || req.client->generation() == req.generation;
+      const unsigned mode = epoch & 3U;
+      const bool allowed = mode == 0 || (mode == 2 && req.type == RfTaskRequest::Type::TX && req.cmd.diagnostic);
+      if (!current || !allowed || req.diagnostic_epoch != epoch) {
+        self->stat_tx_cancelled_.fetch_add(burst.remaining, std::memory_order_relaxed);
+        burst.remaining = 0;
+      } else if (burst.wait_ms(now) == 0 && !self->driver_->defer_tx(now)) {
+        if (req.type == RfTaskRequest::Type::REINIT_FREQ) {
+          burst.remaining = 0;
+          self->rx_ready_.store(false, std::memory_order_release);
+          self->tx_done_.store(false, std::memory_order_release);
+          self->freq2_.store(req.freq.f2);
+          self->freq1_.store(req.freq.f1);
+          self->freq0_.store(req.freq.f0);
+          self->driver_->set_frequency_regs(req.freq.f2, req.freq.f1, req.freq.f0);
         } else {
-        switch (req.type) {
-          case RfTaskRequest::Type::TX:
-            diagnostic_command = req.cmd;
-            self->build_tx_packet_(req.cmd);
-            self->stat_tx_attempts_.fetch_add(1, std::memory_order_relaxed);
-            if (self->driver_->load_and_transmit(self->msg_tx_, self->msg_tx_[0] + 1)) {
-              self->tx_owner_ = req.client;
-              tx_in_progress = true;
-            } else {
-              // load_and_transmit failed — report failure immediately
-              TxResult r{req.client, false};
-              post_tx_done(r);
-            }
-            break;
-
-          case RfTaskRequest::Type::REINIT_FREQ:
-            // Abort any pending TX
-            if (self->tx_owner_ != nullptr) {
-              TxResult r{self->tx_owner_, false};
-              self->tx_owner_ = nullptr;
-              post_tx_done(r);
-              tx_in_progress = false;
-            }
-            self->rx_ready_.store(false, std::memory_order_release);
-            self->tx_done_.store(false, std::memory_order_release);
-            self->freq2_.store(req.freq.f2);
-            self->freq1_.store(req.freq.f1);
-            self->freq0_.store(req.freq.f0);
-            self->driver_->set_frequency_regs(req.freq.f2, req.freq.f1, req.freq.f0);
-            break;
-        }
+          self->build_tx_packet_(req.cmd);
+          self->stat_tx_attempts_.fetch_add(1, std::memory_order_relaxed);
+          burst.started_ms = millis();
+          tx_in_progress = self->driver_->load_and_transmit(self->msg_tx_, self->msg_tx_[0] + 1);
+          if (!tx_in_progress) finish_frame(false);
         }
       }
     }
 
-    // 2. Progress TX via driver
     if (tx_in_progress) {
-      auto result = self->driver_->poll_tx();
-      switch (result) {
-        case TxPollResult::PENDING:
-          break;
-        case TxPollResult::SUCCESS:
-          ESP_LOGV(TAG, "TX complete (success)");
-          {
-            TxResult r{self->tx_owner_, true};
-            self->tx_owner_ = nullptr;
-            tx_in_progress = false;
-            post_tx_done(r);
-          }
-          break;
-        case TxPollResult::FAILED:
-          ESP_LOGW(TAG, "TX complete (failed)");
-          self->stat_tx_recover_.fetch_add(1, std::memory_order_relaxed);
-          {
-            TxResult r{self->tx_owner_, false};
-            self->tx_owner_ = nullptr;
-            tx_in_progress = false;
-            post_tx_done(r);
-          }
-          break;
-      }
+      const auto result = self->driver_->poll_tx();
+      if (result == TxPollResult::FAILED)
+        self->stat_tx_recover_.fetch_add(1, std::memory_order_relaxed);
+      if (result != TxPollResult::PENDING) finish_frame(result == TxPollResult::SUCCESS);
     }
 
     // 3. Drain FIFO if GDO0 interrupt fired (RX mode only — has_data guards this)
@@ -400,7 +361,7 @@ void Elero::rf_task_func_(void *arg) {
 
     // An in-flight frame may finish after a mode request. A window starts only
     // after it finishes and older queued work has been cancelled.
-    if (!tx_in_progress && uxQueueMessagesWaiting(self->tx_queue_handle_) == 0)
+    if (!burst.remaining && uxQueueMessagesWaiting(self->tx_queue_handle_) == 0)
       self->diagnostic_applied_epoch_.store(self->diagnostic_epoch_.load());
 
     // 4. Radio health check (only when idle, including short fault probes)
@@ -430,15 +391,17 @@ void Elero::rf_task_func_(void *arg) {
     // A watchdog drain can synthesize RX work without an ISR. Notifications can
     // also coalesce while a previous TX is active. Never park with work pending.
     if (!tx_in_progress && self->driver_->has_data()) continue;
-    const bool active = tx_in_progress || uxQueueMessagesWaiting(self->tx_queue_handle_) != 0;
+    if (!burst.remaining && uxQueueMessagesWaiting(self->tx_queue_handle_) != 0) continue;
     const uint32_t before = millis();
-    const uint32_t wait_ms = active ? 1U : std::min(FEED_MS, self->driver_->next_health_ms(before));
+    uint32_t wait_ms = std::min(FEED_MS, self->driver_->next_health_ms(before));
+    if (tx_in_progress) wait_ms = 1U;
+    else if (burst.remaining) wait_ms = std::min(wait_ms, std::max<uint32_t>(1, burst.wait_ms(before)));
     if (wait_ms == 0) continue;
     // A notify between the queue check and this call remains pending in FreeRTOS.
     const auto notified = ulTaskNotifyTake(pdTRUE, std::max<TickType_t>(1, pdMS_TO_TICKS(wait_ms)));
-    if (!active) {
-      // Exclude deliberate idle time, but retain late wakeups in the gap metric.
-      previous_loop_ms += std::min(wait_ms, uint32_t(millis() - before));
+    // Exclude scheduled inter-frame and idle sleeps, retaining late wakeups.
+    if (!tx_in_progress) previous_loop_ms += std::min(wait_ms, uint32_t(millis() - before));
+    if (!burst.remaining) {
       auto &counter = notified ? self->idle_notifies_ : self->idle_timeouts_;
       counter.fetch_add(1, std::memory_order_relaxed);
     }
@@ -515,10 +478,10 @@ void Elero::build_tx_packet_(const EleroCommand &cmd) {
   }
 }
 
-bool Elero::request_tx(TxClient *client, const EleroCommand &cmd) {
+bool Elero::request_tx(TxClient *client, const EleroCommand &cmd, uint8_t packets) {
 #ifdef USE_ESP32
   if (!this->diagnostic_tx_allowed(cmd.diagnostic)) return false;
-  if (cmd.num_dests > packet::GROUP_MAX_DESTS) return false;
+  if (!packets || packets > packet::button::PACKETS || cmd.num_dests > packet::GROUP_MAX_DESTS) return false;
   ESP_LOGD(TAG_RF, "TX_REQUEST src=0x%06lx ch=%u cmd=0x%02x type=0x%02x cnt=%u",
            static_cast<unsigned long>(cmd.src_addr), cmd.channel, cmd.payload[4], cmd.type, cmd.counter);
 
@@ -527,6 +490,8 @@ bool Elero::request_tx(TxClient *client, const EleroCommand &cmd) {
   req.type = RfTaskRequest::Type::TX;
   req.cmd = cmd;
   req.client = client;
+  req.generation = client ? client->generation() : 0;
+  req.packets = packets;
   req.diagnostic_epoch = this->diagnostic_epoch_.load();
   return this->enqueue_rf_(req);
 #else
@@ -590,6 +555,10 @@ void Elero::dispatch_packet(const RfPacketInfo &pkt) {
   ESP_LOGV(TAG_RF, "RX_META t=%lu ch=%u type2=0x%02x hop=0x%02x rssi=%.1f crc=%u raw=%s",
            static_cast<unsigned long>(pkt.timestamp_ms), pkt.channel, pkt.type2, pkt.hop,
            pkt.rssi, pkt.crc_ok, format_hex_pretty(pkt.raw, pkt.raw_len).c_str());
+
+  if (pkt.offset_hz != INT32_MIN)
+    ESP_LOGV(TAG_RF, "RX_OFFSET t=%lu estimate_hz=%ld", static_cast<unsigned long>(pkt.timestamp_ms),
+             static_cast<long>(pkt.offset_hz));
 
   // The FIFO parser already validated all offsets. Avoid decoding the block twice.
   ESP_LOGV(TAG_RF, "RX_ROUTE t=%lu bwd=%06lx fwd=%06lx dest_count=%u dest_width=%u dests=%s",

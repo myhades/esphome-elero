@@ -39,6 +39,7 @@ namespace elero {
 struct RfPacketInfo {
   bool is_tx{false};
   bool tx_success{false};  ///< Radio completion only, never motor acknowledgement
+  int32_t offset_hz{INT32_MIN};  ///< Optional diagnostic sample at FIFO drain
   uint32_t timestamp_ms;
   int64_t decoded_at_us{0};  ///< esp_timer_get_time() when decode completed (us, for latency tracking)
   uint32_t src;           ///< Source address (remote for commands, blind for status)
@@ -85,6 +86,8 @@ struct RfTaskRequest {
   enum class Type : uint8_t { TX, REINIT_FREQ } type;
   uint32_t diagnostic_epoch{0};
   uint32_t queued_us{0};
+  uint32_t generation{0};
+  uint8_t packets{1};
   TxClient *client{nullptr};  ///< TX: completion callback target (stable ptr on Device)
   union {
     EleroCommand cmd;                            ///< TX: command to transmit
@@ -99,7 +102,7 @@ struct TxResult {
   TxClient *client{nullptr};  ///< nullptr for fire-and-forget (raw TX)
   bool success{false};
   RfPacketInfo packet{};
-  bool cancelled{false};  ///< Discarded before touching the radio.
+  uint32_t generation{0};
 };
 
 }  // namespace elero
@@ -128,7 +131,7 @@ class Elero : public Component {
   // Non-blocking TX API for CommandSender.
   // Posts command to RF task queue. Returns true if queued, false if queue full.
   // Completion is notified asynchronously via TxClient::on_tx_complete() on Core 1.
-  [[nodiscard]] bool request_tx(TxClient *client, const EleroCommand &cmd);
+  [[nodiscard]] bool request_tx(TxClient *client, const EleroCommand &cmd, uint8_t packets = 1);
 
   // Raw TX API (for WebSocket debugging/testing) — fire-and-forget via queue.
   [[nodiscard]] bool send_raw_command(uint32_t dst_addr, uint32_t src_addr, uint8_t channel,
@@ -208,7 +211,6 @@ class Elero : public Component {
   std::atomic<bool> tx_done_{false};    ///< ISR→RF task: TX transmission complete
 
   // ─── RF task-exclusive state (never accessed from main loop after setup) ───
-  TxClient *tx_owner_{nullptr};        ///< Current TX owner (for completion callback)
   uint8_t msg_rx_[CC1101_FIFO_LENGTH + 1]; ///< RX FIFO buffer (RF task only)
   uint8_t msg_tx_[CC1101_FIFO_LENGTH]; ///< TX packet buffer (RF task only)
 

@@ -176,12 +176,37 @@ constexpr uint8_t next_counter(uint8_t current) {
 namespace button {
 constexpr uint8_t RELEASE = 0x00;                 ///< Release command byte (stops dimming)
 constexpr uint8_t PACKETS = 3;                    ///< 3 packets per button phase
-constexpr uint32_t INTER_PACKET_MS = 10;          ///< 10ms between button packet repeats
+constexpr uint32_t INTER_PACKET_MS = 10;          ///< Minimum quiet time after a frame
 constexpr uint8_t MSG_LENGTH = 0x1B;              ///< Button packet length (27 bytes)
 constexpr uint8_t TYPE2 = 0x10;                   ///< type2 for button packets
 constexpr uint8_t HOP = 0x00;                     ///< hop count for button packets
 constexpr uint8_t GROUP_BASE_LENGTH = 26;         ///< Group 0x44 base length (len = 26 + N)
 constexpr uint8_t GROUP_CHANNEL = 0x00;           ///< Channel byte for group packets (group marker)
+
+// Target the median completion spacing of working Raffstore bursts (36-43 ms).
+// Anchor each repeat to its actual start. A delayed frame must not cause catch-up TX.
+struct Burst {
+  static constexpr uint32_t PERIOD_MS = 38;
+  uint8_t remaining{};
+  uint32_t started_ms{};
+  uint32_t delay_ms{};
+
+  uint32_t wait_ms(uint32_t now) const {
+    const uint32_t elapsed = now - started_ms;
+    return elapsed < delay_ms ? delay_ms - elapsed : 0;
+  }
+
+  void finish_frame(bool success, uint32_t now) {
+    if (!success || remaining <= 1) {
+      remaining = 0;
+      return;
+    }
+    --remaining;
+    const uint32_t elapsed = now - started_ms;
+    delay_ms = elapsed + INTER_PACKET_MS;
+    if (delay_ms < PERIOD_MS) delay_ms = PERIOD_MS;
+  }
+};
 }  // namespace button
 
 // ═══════════════════════════════════════════════════════════════════════════════

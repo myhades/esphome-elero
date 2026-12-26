@@ -109,10 +109,13 @@ class RadioDriver {
   /// @return Number of bytes read (0 on overflow or empty FIFO)
   virtual size_t read_fifo(uint8_t *buf, size_t max_len) = 0;
 
+  /// Optional post-reception estimate. Leave the caller's value intact if uncertain.
+  virtual void read_rx_offset(int32_t &hz) {}
+
   // ── Health ─────────────────────────────────────────────────────────────────
 
   /// Check radio health (periodic watchdog).
-  /// Only call when TX is idle. Internally throttled to every 5 seconds.
+  /// Only call when TX is idle. Internally throttled.
   virtual RadioHealth check_health() = 0;
 
   /// Remaining time to next mandatory check, including any pending fault probe.

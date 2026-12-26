@@ -62,7 +62,7 @@ template<int...> struct SPIDevice {
   uint8_t read_byte() {
     assert(selected);
     if (address == CC1101_PATABLE) return bad_pa ? 0 : pa[pos++];
-    if (unstable && address == CC1101_RXBYTES) return reg[address] ^= 1;
+    if (unstable && (address == CC1101_FREQEST || address == CC1101_RXBYTES)) return reg[address] ^= 1;
     if (address == CC1101_RXFIFO) {
       assert(reg[CC1101_RXBYTES] > 0);
       return reg[CC1101_RXBYTES]--;

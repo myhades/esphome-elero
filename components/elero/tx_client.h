@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 
 namespace esphome::elero {
@@ -13,11 +14,11 @@ namespace esphome::elero {
 /// Ownership model:
 /// - A TxClient calls Elero::request_tx() to request transmission
 /// - If granted (returns true), the client becomes the "owner" of the TX
-/// - The hub calls on_tx_complete() exactly once when TX finishes
-/// - After the callback, ownership is released and another client can transmit
+/// - The hub reports each completed frame in order; failure ends a burst.
+/// - Cancellation invalidates both unsent repeats and late callbacks.
 ///
 /// Thread safety:
-/// - All calls happen in the main ESPHome loop (single-threaded)
+/// - Only the generation is read across cores. Callbacks run on the main loop.
 /// - Callbacks are never called from ISR context
 /// - Re-entrancy: on_tx_complete() may call request_tx() for a new transmission
 class TxClient {
@@ -30,18 +31,22 @@ class TxClient {
   TxClient(TxClient &&) = delete;
   TxClient &operator=(TxClient &&) = delete;
 
-  /// Called by Elero hub when TX completes.
-  ///
-  /// This callback is guaranteed to be called exactly once for each successful
-  /// request_tx() call. It will be called even on timeout or abort scenarios.
-  ///
-  /// @param success true if transmission succeeded (packet sent, FIFO empty),
-  ///                false on timeout, hardware error, or abort
+  uint32_t generation() const { return generation_.load(); }
+
+  /// A frame already on air can finish after STOP has taken ownership.
+  void complete_if_current(uint32_t generation, bool success) {
+    if (generation == this->generation()) this->on_tx_complete(success);
+  }
+
   virtual void on_tx_complete(bool success) = 0;
 
  protected:
   // Only derived classes can construct
   TxClient() = default;
+  void cancel_pending() { ++this->generation_; }
+
+ private:
+  std::atomic<uint32_t> generation_{0};
 };
 
 }  // namespace esphome::elero

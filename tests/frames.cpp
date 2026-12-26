@@ -26,8 +26,10 @@ constexpr uint8_t GROUP[] = {
 struct Hub {
   EleroCommand last{};
   unsigned calls{};
-  bool request_tx(TxClient *, const EleroCommand &cmd) {
+  uint8_t frames{};
+  bool request_tx(TxClient *, const EleroCommand &cmd, uint8_t count) {
     ++calls;
+    frames = count;
     last = cmd;
     return true;
   }
@@ -37,40 +39,75 @@ void test_interruptions() {
   MockTimeProvider clock;
   set_time_provider(&clock);
   for (uint32_t start : {1000u, 0x80000010u, 0xfffffffcu}) {
-    for (int completed = 0; completed <= 3; ++completed) {
+    button::Burst burst{3, start, 0};
+    assert(!burst.wait_ms(start));
+    burst.finish_frame(true, start + 5);
+    assert(burst.remaining == 2 && burst.wait_ms(start + 5) == 33);
+    assert(burst.wait_ms(start + 37) == 1 && burst.wait_ms(start + 38) == 0);
+    // A long in-flight reception or late wake must never compress the next gap.
+    burst.started_ms = start + 45;
+    burst.finish_frame(true, start + 80);
+    assert(burst.remaining == 1 && burst.wait_ms(start + 80) == 10);
+    burst.finish_frame(true, start + 95);
+    assert(!burst.remaining);
+
+    for (int completed = -1; completed <= 3; ++completed) {
       clock.current_time = start;
       CommandSender sender;
       Hub hub;
       sender.command().counter = 255;
       assert(sender.enqueue(0x21));
-      for (int i = 0; i < completed; ++i) {
+      const auto prior = sender.generation();
+      if (completed >= 0) {
         sender.process_queue(clock.millis(), &hub, "test");
-        assert(hub.calls == i + 1U && hub.last.counter == 255);
-        sender.on_tx_complete(true);
-        clock.advance(button::INTER_PACKET_MS - 1);
-        sender.process_queue(clock.millis(), &hub, "test");
-        assert(hub.calls == i + 1U);
-        clock.advance(1);
+        assert(hub.calls == 1 && hub.frames == 3 && hub.last.counter == 255);
       }
+      for (int i = 0; i < completed; ++i) {
+        sender.complete_if_current(prior, true);
+        clock.advance(38);
+        sender.process_queue(clock.millis(), &hub, "test");
+        assert(hub.calls == 1);
+      }
+      sender.clear_queue();
       sender.clear_queue();
       assert(sender.enqueue(command::STOP));
       sender.process_queue(clock.millis(), &hub, "test");
-      assert(hub.last.payload[4] == command::STOP && hub.last.counter == (completed ? 1 : 255));
+      assert(hub.last.payload[4] == command::STOP && hub.last.counter == (completed >= 0 ? 1 : 255));
+      if (completed >= 0 && completed < 3) {
+        assert(sender.generation() != prior);
+        sender.complete_if_current(prior, true);
+        sender.complete_if_current(prior, false);
+        assert(sender.state() == CommandSender::State::TX_PENDING);
+      }
+      for (int i = 0; i < 3; ++i) {
+        assert(sender.is_busy());
+        sender.complete_if_current(sender.generation(), true);
+      }
+      assert(!sender.is_busy());
     }
   }
-  for (bool pending : {true, false}) {
+  for (bool timeout : {true, false}) {
     CommandSender sender;
     Hub hub;
+    assert(!sender.enqueue(0x41, 0) && !sender.enqueue(0x41, 4));
     assert(sender.enqueue(0x41));
     sender.process_queue(clock.millis(), &hub, "test");
-    if (!pending) sender.on_tx_complete(false);
-    sender.clear_queue();
-    sender.clear_queue();
-    assert(sender.enqueue(command::STOP));
-    if (pending) sender.on_tx_complete(true);
+    sender.on_tx_complete(true);
+    if (timeout) {
+      const auto old = sender.generation();
+      clock.advance(CommandSender::TX_PENDING_TIMEOUT_MS + 1);
+      sender.process_queue(clock.millis(), &hub, "test");
+      assert(sender.generation() != old);
+    } else {
+      sender.on_tx_complete(false);
+    }
+    clock.advance(50);
     sender.process_queue(clock.millis(), &hub, "test");
-    assert(hub.calls == 2 && hub.last.counter == 2 && hub.last.payload[4] == command::STOP);
+    assert(hub.calls == 2 && hub.frames == 2 && hub.last.counter == 1);
   }
+  button::Burst failed{3, 0, 0};
+  failed.finish_frame(false, 5);
+  assert(!failed.remaining);
   set_time_provider(nullptr);
 }
 }  // namespace

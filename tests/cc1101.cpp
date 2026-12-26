@@ -32,6 +32,28 @@ void test_frames();
 
 int main() {
   test_frames();
+  {
+    Fixture f(0, false);
+    int32_t hz = INT32_MIN;
+    f.reg[CC1101_FREQEST] = 0xff; // -1 step is a valid sample, distinct from a bus error.
+    f.read_rx_offset(hz);
+    assert(hz == -1586);
+    f.reg[CC1101_FREQEST] = 8;
+    f.read_rx_offset(hz);
+    assert(hz == 12695);
+    hz = INT32_MIN;
+    f.unstable = true;
+    f.read_rx_offset(hz);
+    assert(hz == INT32_MIN);
+    f.unstable = false;
+    f.pin.high = true;
+    f.read_rx_offset(hz);
+    assert(hz == INT32_MIN && f.read_bursts == 6);
+    f.pin.high = false;
+    f.miso.high = true;
+    f.read_rx_offset(hz);
+    assert(hz == INT32_MIN && !f.selected);
+  }
   for (uint32_t start : {10000u, 0xfffffffcu}) {
     Fixture f(0, true);
     assert(f.defer_tx(start) && f.defer_tx(start + 7));
