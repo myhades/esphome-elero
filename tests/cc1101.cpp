@@ -148,6 +148,7 @@ int main() {
     assert(f.reg[CC1101_PKTLEN] <= 61 && f.reg[CC1101_MCSM1] == 0x3f);
     assert(f.reg[CC1101_IOCFG0] == 6 && f.reg[CC1101_MARCSTATE] == CC1101_MARCSTATE_RX);
     assert(f.reg[CC1101_FOCCFG] == 0x1e && f.reg[CC1101_FSCTRL0] == 0);
+    assert(f.reg[CC1101_BSCFG] == 0x1c && f.reg[CC1101_MDMCFG4] == 0x7b && f.reg[CC1101_MDMCFG3] == 0x83);
     assert(f.reg[CC1101_FREQ2] == 0x21 && f.reg[CC1101_FREQ1] == 0x71 && f.reg[CC1101_FREQ0] == 0x7a);
     f.miso.high = true;
     assert(!f.tx_prepare_for_fsm() && !f.selected && f.commands.size() == 2);

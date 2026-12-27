@@ -28,6 +28,9 @@ constexpr uint8_t PKTCTRL1 = 0x84; // PQT=4, append status
 // This motor repeatedly reached +18 FREQEST steps at the BW/8 limit.
 // Give RX tracking BW/4 headroom without changing the RF center or TX.
 constexpr uint8_t FOCCFG = 0x1E;
+// Keep symbol timing recovery but disable data-rate offset tracking (BS_LIMIT=0).
+// The wide +/-12.5% setting lost motor replies at the same fixed 76.8 kBaud.
+constexpr uint8_t BSCFG = 0x1C;
 constexpr uint8_t MDMCFG4 = 0x7B;
 constexpr uint8_t MDMCFG3 = 0x83;
 constexpr uint32_t BIT_RATE = (uint64_t(XTAL_HZ) * (256 + MDMCFG3) << (MDMCFG4 & 0x0f)) >> 28;
@@ -361,6 +364,7 @@ bool CC1101Driver::inspect_config_() {
       {CC1101_IOCFG0, GDO_PACKET}, {CC1101_PKTCTRL1, PKTCTRL1}, {CC1101_PKTCTRL0, 0x45},
       {CC1101_MDMCFG4, MDMCFG4}, {CC1101_MDMCFG3, MDMCFG3}, {CC1101_PKTLEN, CC1101_MAX_BODY},
       {CC1101_SYNC1, SYNC1}, {CC1101_SYNC0, SYNC0}, {CC1101_MDMCFG2, MDMCFG2}, {CC1101_FOCCFG, FOCCFG},
+      {CC1101_BSCFG, BSCFG},
       {CC1101_MDMCFG1, MDMCFG1}, {CC1101_MCSM0, 0x18}, {CC1101_MCSM1, 0x3f},
       {CC1101_FREQ2, this->freq2_}, {CC1101_FREQ1, this->freq1_}, {CC1101_FREQ0, this->freq0_}};
   for (const auto &reg : expected) {
@@ -482,7 +486,7 @@ bool CC1101Driver::init_registers() {
       {CC1101_MDMCFG3, MDMCFG3}, {CC1101_MDMCFG2, MDMCFG2}, {CC1101_MDMCFG1, MDMCFG1},
       {CC1101_MDMCFG0, 0xF8}, {CC1101_CHANNR, 0x00}, {CC1101_DEVIATN, 0x43},
       {CC1101_FREND1, 0xB6}, {CC1101_FREND0, 0x10}, {CC1101_MCSM0, 0x18},
-      {CC1101_MCSM1, 0x3F}, {CC1101_FOCCFG, FOCCFG}, {CC1101_BSCFG, 0x1F},
+      {CC1101_MCSM1, 0x3F}, {CC1101_FOCCFG, FOCCFG}, {CC1101_BSCFG, BSCFG},
       {CC1101_AGCCTRL2, 0xC7}, {CC1101_AGCCTRL1, 0x00}, {CC1101_AGCCTRL0, 0xB2},
       {CC1101_FSCAL3, 0xEA}, {CC1101_FSCAL2, 0x2A}, {CC1101_FSCAL1, 0x00},
       {CC1101_FSCAL0, 0x1F}, {CC1101_TEST2, 0x81},
