@@ -52,6 +52,7 @@ class YamlCover final : public cover::Cover, public Component {
   RfProfile profile_{};
   CommandSender sender_;
   packet::RecentCommand recent_;
+  cover_sm::StatusChecks checks_;
   cover_sm::Context timing_{};
   cover_sm::State state_{cover_sm::Idle{}};
   cover_sm::Operation last_direction_{cover_sm::Operation::OPENING};

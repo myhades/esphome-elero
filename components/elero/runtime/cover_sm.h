@@ -53,6 +53,49 @@ struct Stopping {
 
 using State = std::variant<Idle, Opening, Closing, Stopping>;
 
+// One deadline in the existing cover tick. A reply ends the retry cycle.
+class StatusChecks {
+ public:
+    static constexpr uint32_t PERIOD_MS = 120000;
+    static constexpr uint32_t FIRST_RETRY_MS = 15000;
+    static constexpr uint32_t SECOND_RETRY_MS = 30000;
+    static constexpr uint32_t RECOVERY_MS = 60000;
+
+    void schedule(uint32_t now, uint32_t delay = PERIOD_MS) {
+        next_ms_ = now + delay;
+        attempts_ = 0;
+    }
+
+    bool due(uint32_t now, const State &state) const {
+        return std::holds_alternative<Idle>(state) && static_cast<int32_t>(now - next_ms_) >= 0;
+    }
+
+    void queued(uint32_t now, uint8_t counter) {
+        counter_ = counter;
+        queued_ms_ = now;
+        superseded_ = false;
+        // A valid reply resets attempts_ via schedule(). Otherwise stay at
+        // the recovery interval after the third unanswered request.
+        if (attempts_ < 3) ++attempts_;
+        next_ms_ = now + (attempts_ == 1 ? FIRST_RETRY_MS : attempts_ == 2 ? SECOND_RETRY_MS : RECOVERY_MS);
+    }
+
+    void control(uint32_t now, uint32_t settle_ms) {
+        // A late CHECK reply can otherwise undo a newer movement command.
+        superseded_ = counter_ != 0 && now - queued_ms_ < 500;
+        schedule(now, settle_ms);
+    }
+
+    bool stale(uint32_t now, uint8_t echoed_counter) const {
+        return superseded_ && counter_ == echoed_counter && now - queued_ms_ < 500;
+    }
+
+ private:
+    uint32_t next_ms_{}, queued_ms_{};
+    uint8_t attempts_{}, counter_{};
+    bool superseded_{false};
+};
+
 // ═══════════════════════════════════════════════════════════════════════════════
 // CONTEXT — immutable device parameters, passed to transition functions
 // ═══════════════════════════════════════════════════════════════════════════════

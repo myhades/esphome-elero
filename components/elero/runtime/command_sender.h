@@ -165,6 +165,11 @@ class CommandSender {
   }
 
   State state() const { return this->state_; }
+  uint8_t counter() const { return command_.counter; }
+  void cancel_check() {
+    if (!command_queue_.empty() && command_queue_.front().encoding.command == packet::command::CHECK)
+      clear_queue();
+  }
   bool is_busy() const { return this->state_ != State::IDLE || !this->command_queue_.empty(); }
   size_t queue_size() const { return this->command_queue_.size(); }
 

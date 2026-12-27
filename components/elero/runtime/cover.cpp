@@ -43,7 +43,9 @@ const char *elero_state_to_string(uint8_t state) {
 }  // namespace
 
 void YamlCover::setup() {
-  publish_(millis());
+  const auto now = millis();
+  checks_.schedule(now, timing_.post_stop_cooldown_ms);
+  publish_(now);
 }
 
 cover::CoverTraits YamlCover::get_traits() {
@@ -87,10 +89,13 @@ void YamlCover::travel_(uint8_t command, float target) {
   const bool up = command == packet::command::UP;
   if (stop)
     sender_.clear_queue();
+  else
+    sender_.cancel_check();
   const auto &action = stop ? profile_.stop : up ? profile_.up : profile_.down;
   if (!sender_.enqueue_encoded(profile_.encode(action), action.packets))
     return;
   const uint32_t now = millis();
+  checks_.control(now, timing_.post_stop_cooldown_ms);
   ESP_LOGD(TAG, "COMMAND t=%lu device=0x%06x action=0x%02x queue=%u", static_cast<unsigned long>(now),
            static_cast<unsigned>(profile_.status_address), action.command, unsigned(sender_.queue_size()));
   if (!stop)
@@ -104,18 +109,23 @@ void YamlCover::travel_(uint8_t command, float target) {
 }
 
 void YamlCover::query_status() {
+  // Manual and scheduled queries share the same idle-only path.
   if (!hub_->normal_control_enabled() || sender_.is_busy() || !std::holds_alternative<cover_sm::Idle>(state_))
     return;
-  if (sender_.enqueue_encoded(profile_.encode(profile_.check), profile_.check.packets))
+  if (sender_.enqueue_encoded(profile_.encode(profile_.check), profile_.check.packets)) {
+    checks_.queued(millis(), sender_.counter());
     ESP_LOGD(TAG, "CHECK queued for 0x%06x", static_cast<unsigned>(profile_.status_address));
+  }
 }
 
 void YamlCover::tilt_step(bool up) {
   if (!hub_->normal_control_enabled() || !profile_.supports_tilt)
     return;
   const auto &action = up ? profile_.tilt_up : profile_.tilt_down;
+  sender_.cancel_check();
   if (!sender_.enqueue_encoded(profile_.encode(action), action.packets))
     return;
+  checks_.control(millis(), timing_.post_stop_cooldown_ms);
   tilting_ = true;
   reason_ = up ? "tilt_up_queued" : "tilt_down_queued";
   publish_(millis());
@@ -170,7 +180,7 @@ bool YamlCover::debug_send(int command, int type, int type2, int hop, int destin
 void YamlCover::on_packet(const RfPacketInfo &frame) {
   const uint32_t now = frame.timestamp_ms;
   if (packet::is_status_packet(frame.type)) {
-    if (frame.src != profile_.status_address)
+    if (frame.src != profile_.status_address || checks_.stale(now, frame.channel))
       return;
     using namespace packet::state;
     last_seen_ms_ = now;
@@ -180,6 +190,8 @@ void YamlCover::on_packet(const RfPacketInfo &frame) {
                         raw_state_ == START_MOVING_DOWN;
     if (!(tilting_ && moving))
       state_ = cover_sm::on_rf_status(state_, raw_state_, now, timing_);
+    checks_.schedule(now);
+    if (moving) sender_.cancel_check();
     confirmed_ = raw_state_ == TOP || raw_state_ == BOTTOM || raw_state_ == TOP_TILT || raw_state_ == BOTTOM_TILT;
     if (confirmed_)
       timing_.position_known = true;
@@ -190,6 +202,7 @@ void YamlCover::on_packet(const RfPacketInfo &frame) {
       return;
     // A physical remote command supersedes any queued travel or timed target.
     cancel_pending();
+    checks_.control(now, timing_.post_stop_cooldown_ms);
     tilting_ = command == packet::command::TILT;
     if (tilting_) {
       reason_ = "observed_tilt_command";
@@ -208,6 +221,8 @@ void YamlCover::tick(uint32_t now) {
   state_ = cover_sm::on_tick(state_, now, timing_);
   const bool changed = state_.index() != before;
   if (changed) {
+    // Stopping already includes the three-second cooldown.
+    checks_.schedule(now, stopping ? 0 : timing_.post_stop_cooldown_ms);
     confirmed_ = false;
     const auto *idle = std::get_if<cover_sm::Idle>(&state_);
     if (idle && idle->estimated_endpoint) {
@@ -224,6 +239,10 @@ void YamlCover::tick(uint32_t now) {
     if (std::holds_alternative<cover_sm::Opening>(state_) ? pos >= target_ : pos <= target_)
       travel_(packet::command::STOP);
   }
+  if (checks_.due(now, state_) && profile_.check.command == packet::command::CHECK &&
+      profile_.check.type == packet::msg_type::COMMAND &&
+      profile_.encode(profile_.check).dst_addr == profile_.status_address)
+    query_status();
   sender_.process_queue(now, hub_, "elero.cover");
   if (changed || (moving && now - last_published_ms_ >= packet::timing::PUBLISH_THROTTLE_MS))
     publish_(now);

@@ -204,6 +204,63 @@ void test_travel() {
   assert(position(confirmed, start + 15000, timing) == POSITION_CLOSED);
 }
 
+void test_status_checks() {
+  using namespace cover_sm;
+  for (uint32_t start : {1000u, 0xfffffff0u}) {
+    StatusChecks checks;
+    checks.schedule(start, 3000);
+    uint32_t now = start + 3000;
+    assert(!checks.due(now - 1, Idle{}) && checks.due(now, Idle{}));
+    assert(!checks.due(now, Opening{}) && !checks.due(now, Closing{}) && !checks.due(now, Stopping{}));
+    uint8_t sequence = 0;
+    for (uint32_t interval : {15000u, 30000u, 60000u, 60000u, 60000u}) {
+      assert(checks.due(now, Idle{}));
+      checks.queued(now, ++sequence);
+      now += interval;
+      assert(!checks.due(now - 1, Idle{}));
+    }
+    assert(checks.due(now, Idle{}));
+    checks.queued(now, ++sequence);
+    checks.schedule(now + 100);
+    assert(!checks.due(now + 120099, Idle{}));
+    assert(checks.due(now + 120100, Idle{}));
+    now += 120100;
+    checks.queued(now, ++sequence);
+    assert(!checks.due(now + 14999, Idle{}) && checks.due(now + 15000, Idle{}));
+    now += 15000;
+    checks.queued(now, ++sequence);
+    now += 30000;
+    // A long outage must not wrap the attempt count back to fast retries.
+    for (unsigned i = 0; i < 300; ++i) {
+      checks.queued(now, sequence = next_counter(sequence));
+      assert(!checks.due(now + 59999, Idle{}) && checks.due(now + 60000, Idle{}));
+      now += 60000;
+    }
+
+    checks.queued(start, 5);
+    checks.control(start + 10, 3000);
+    assert(checks.stale(start + 80, 5) && !checks.stale(start + 80, 6));
+    assert(!checks.stale(start + 501, 5));
+    assert(!checks.due(start + 3009, Idle{}) && checks.due(start + 3010, Idle{}));
+
+    CommandSender sender;
+    Hub hub;
+    TxParams query{}, up{};
+    query.command = command::CHECK;
+    up.command = 0x21;
+    assert(sender.enqueue_encoded(query, 1));
+    sender.process_queue(start, &hub, "check");
+    const auto old = sender.generation();
+    sender.cancel_check();
+    assert(!sender.is_busy() && old != sender.generation());
+    assert(sender.enqueue_encoded(up, 1));
+    sender.cancel_check();
+    sender.process_queue(start, &hub, "up");
+    sender.complete_if_current(old, true);
+    assert(hub.last.command == 0x21 && sender.is_busy());
+  }
+}
+
 void test_interruptions() {
   auto &now = esphome::now_ms;
   packet::TxParams up{}, stop{}, down{};
@@ -290,6 +347,7 @@ void test_frames() {
   test_group_stop();
   test_paired_remote();
   test_travel();
+  test_status_checks();
   test_interruptions();
   auto stop = parse_packet(STOP, sizeof STOP);
   assert(stop.valid && stop.command == command::STOP && stop.counter == 228 && stop.prefix[1] == 1);
