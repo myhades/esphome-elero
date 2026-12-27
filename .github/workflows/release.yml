@@ -1,38 +1,91 @@
-name: Publish stable
+name: Release
+
 on:
-  release:
-    types: [released]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Version without v (e.g. 0.1.1)
+        required: true
+        type: string
+      publish:
+        description: Publish from main after full validation (otherwise preview only)
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
-concurrency: elero-stable
+concurrency:
+  group: release-${{ inputs.publish }}
+  cancel-in-progress: false
+
+env:
+  VERSION: ${{ inputs.version }}
 
 jobs:
-  verify-release:
-    # The stable branch ruleset requires this check on the target commit.
-    name: Published Elero release
+  notes:
     runs-on: ubuntu-latest
+    outputs:
+      body: ${{ steps.generate.outputs.body }}
     steps:
-      - name: Verify the published release and its tag
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check release target
+        if: inputs.publish
+        run: |
+          if [[ "$GITHUB_REF" != refs/heads/main ]]; then
+            echo "::error::Publish from main only"
+            exit 1
+          fi
+          current=$(python3 -c 'import tomllib; print(tomllib.load(open("scripts/pyproject.toml", "rb"))["project"]["version"])')
+          if [[ "$current" != "$VERSION" ]]; then
+            echo "::error::Update scripts/pyproject.toml and scripts/uv.lock first"
+            exit 1
+          fi
+      - name: Generate release notes
+        id: generate
         env:
           GH_TOKEN: ${{ github.token }}
-          RELEASE_ID: ${{ github.event.release.id }}
         run: |
-          tag=$(gh api "repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID" \
-            --jq 'select(.draft == false and .prerelease == false and .published_at != null) | .tag_name')
-          test "refs/tags/$tag" = "$GITHUB_REF"
-          test "$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_REF" --jq .sha)" = "$GITHUB_SHA"
+          previous=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)
+          python3 .github/scripts/release_notes.py "$previous" "$VERSION" > "$RUNNER_TEMP/notes.md"
+          echo "# v$VERSION" >> "$GITHUB_STEP_SUMMARY"
+          cat "$RUNNER_TEMP/notes.md" >> "$GITHUB_STEP_SUMMARY"
+          echo "body=$(jq -Rs . "$RUNNER_TEMP/notes.md")" >> "$GITHUB_OUTPUT"
 
-  update-stable:
-    needs: verify-release
+  validate:
+    needs: notes
+    if: inputs.publish
+    uses: ./.github/workflows/ci.yml
+
+  publish:
+    needs: [notes, validate]
+    if: inputs.publish && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      actions: write
     steps:
-      - name: Fast-forward stable to the released commit
+      - name: Publish the validated commit
         env:
           GH_TOKEN: ${{ github.token }}
+          NOTES: ${{ fromJSON(needs.notes.outputs.body) }}
         run: |
-          gh api --method PATCH "repos/$GITHUB_REPOSITORY/git/refs/heads/stable" \
-            -f sha="$GITHUB_SHA" -F force=false --jq .object.sha
+          repo="repos/$GITHUB_REPOSITORY"
+          main=$(gh api "$repo/git/ref/heads/main" --jq .object.sha)
+          if [[ "$main" != "$GITHUB_SHA" ]]; then
+            echo "::error::main changed during validation"
+            exit 1
+          fi
+          tag="v$VERSION"
+          refs=$(gh api "$repo/git/matching-refs/tags/$tag" --jq '.[].ref')
+          if grep -Fxq "refs/tags/$tag" <<< "$refs"; then
+            echo "::error::Tag $tag already exists"
+            exit 1
+          fi
+          gh release create "$tag" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --title "$tag" --notes "$NOTES"
+          # A release created with GITHUB_TOKEN does not fire the release event.
+          gh workflow run stable.yml --repo "$GITHUB_REPOSITORY" --ref "$tag"

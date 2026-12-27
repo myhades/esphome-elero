@@ -1,0 +1,39 @@
+name: Publish stable
+on:
+  release:
+    types: [released]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency: elero-stable
+
+jobs:
+  verify-release:
+    # The stable branch ruleset requires this check on the target commit.
+    name: Published Elero release
+    runs-on: ubuntu-latest
+    steps:
+      - name: Verify the published release and its tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          test "$GITHUB_REF_TYPE" = tag
+          tag=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$GITHUB_REF_NAME" \
+            --jq 'select(.draft == false and .prerelease == false and .published_at != null) | .tag_name')
+          test "refs/tags/$tag" = "$GITHUB_REF"
+          test "$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_REF" --jq .sha)" = "$GITHUB_SHA"
+
+  update-stable:
+    needs: verify-release
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Fast-forward stable to the released commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api --method PATCH "repos/$GITHUB_REPOSITORY/git/refs/heads/stable" \
+            -f sha="$GITHUB_SHA" -F force=false --jq .object.sha
