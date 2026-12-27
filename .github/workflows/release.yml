@@ -66,7 +66,6 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
-      actions: write
     steps:
       - name: Publish the validated commit
         env:
@@ -87,5 +86,13 @@ jobs:
           fi
           gh release create "$tag" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
             --title "$tag" --notes "$NOTES"
-          # A release created with GITHUB_TOKEN does not fire the release event.
-          gh workflow run stable.yml --repo "$GITHUB_REPOSITORY" --ref "$tag"
+
+  stable:
+    needs: publish
+    permissions:
+      contents: write
+      statuses: write
+    uses: ./.github/workflows/stable.yml
+    with:
+      tag: v${{ inputs.version }}
+      sha: ${{ github.sha }}
