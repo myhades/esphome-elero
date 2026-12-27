@@ -92,14 +92,13 @@ static bool is_rf_stopped(uint8_t s) {
 State on_rf_status(const State &state, uint8_t state_byte, uint32_t now,
                    const Context &ctx) {
     const uint8_t s = state_byte;
+    // Both height limits override estimates, even during the STOP cooldown.
+    if (s == packet::state::TOP || s == packet::state::TOP_TILT) return Idle{POSITION_OPEN};
+    if (s == packet::state::BOTTOM || s == packet::state::BOTTOM_TILT) return Idle{POSITION_CLOSED};
 
     return std::visit(overloaded{
         // ── From Idle ──────────────────────────────────────────────
         [&](const Idle &idle) -> State {
-            if (s == packet::state::TOP) return Idle{POSITION_OPEN};
-            if (s == packet::state::BOTTOM) return Idle{POSITION_CLOSED};
-            if (s == packet::state::TOP_TILT) return Idle{POSITION_OPEN};
-            if (s == packet::state::BOTTOM_TILT) return Idle{POSITION_CLOSED};
             if (idle.suppress_moving && (s == packet::state::MOVING_UP ||
                                          s == packet::state::MOVING_DOWN)) return state;
             if (is_rf_moving_up(s)) return Opening{idle.position, now};
@@ -110,10 +109,6 @@ State on_rf_status(const State &state, uint8_t state_byte, uint32_t now,
 
         // ── From Opening ───────────────────────────────────────────
         [&](const Opening &opening) -> State {
-            if (s == packet::state::TOP) return Idle{POSITION_OPEN};
-            if (s == packet::state::BOTTOM) return Idle{POSITION_CLOSED};
-            if (s == packet::state::TOP_TILT) return Idle{POSITION_OPEN};
-            if (s == packet::state::BOTTOM_TILT) return Idle{POSITION_CLOSED};
             if (s == packet::state::TILT) {
                 float pos = position_during_opening(
                     opening.start_position, opening.start_ms,
@@ -139,10 +134,6 @@ State on_rf_status(const State &state, uint8_t state_byte, uint32_t now,
 
         // ── From Closing ───────────────────────────────────────────
         [&](const Closing &closing) -> State {
-            if (s == packet::state::BOTTOM) return Idle{POSITION_CLOSED};
-            if (s == packet::state::TOP) return Idle{POSITION_OPEN};
-            if (s == packet::state::TOP_TILT) return Idle{POSITION_OPEN};
-            if (s == packet::state::BOTTOM_TILT) return Idle{POSITION_CLOSED};
             if (s == packet::state::TILT) {
                 float pos = position_during_closing(
                     closing.start_position, closing.start_ms,
@@ -170,8 +161,6 @@ State on_rf_status(const State &state, uint8_t state_byte, uint32_t now,
         [&](const Stopping &) -> State {
             // During cooldown, only definitive endpoint states are respected.
             // Transient MOVING_UP/DOWN are ignored (they're echoes from before STOP).
-            if (s == packet::state::TOP) return Idle{POSITION_OPEN};
-            if (s == packet::state::BOTTOM) return Idle{POSITION_CLOSED};
             return state;
         },
     }, state);

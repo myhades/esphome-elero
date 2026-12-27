@@ -57,17 +57,16 @@ cover:
     name: Raffstore
     device_class: blind
     status_address: 0x300001
-    command_address: 0x200001
     remote_address: 0x100001
-    channel: 17
+    channel: 33
     state_strategy: feedback
     open_duration: 55s
     close_duration: 55s
     endpoint_margin: 2s
     commands:
-      up: {command: 0x21, type: 0x44, type2: 0x10, hop: 0x00}
-      down: {command: 0x41, type: 0x44, type2: 0x10, hop: 0x00}
-      stop: {command: 0x10, type: 0x44, type2: 0x10, hop: 0x00}
+      up: {command: 0x21, type: 0x6A, type2: 0x10, hop: 0, payload_2: 1, packets: 1}
+      down: {command: 0x41, type: 0x6A, type2: 0x10, hop: 0, payload_2: 1, packets: 1}
+      stop: {command: 0x10, type: 0x6A, type2: 0x10, hop: 0, payload_2: 1, packets: 1}
       check: {command: 0x00, type: 0x6A, destination: status}
 
 sensor:

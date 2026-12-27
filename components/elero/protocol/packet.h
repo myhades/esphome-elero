@@ -103,7 +103,6 @@ constexpr uint32_t MAX_BACKOFF_MS = 400;          ///< Maximum TX retry backoff 
 
 namespace limits {
 constexpr uint8_t SEND_RETRIES = 3;           ///< Max TX retry attempts
-constexpr uint8_t CHECK_PACKETS = 1;          ///< One frame per explicit status request
 constexpr uint8_t MAX_COMMAND_QUEUE = 10;     ///< Max commands per blind
 constexpr uint8_t COUNTER_MAX = 255;          ///< Counter wrap-around value
 }  // namespace limits
@@ -328,8 +327,8 @@ struct TxParams {
   uint8_t type2{defaults::TYPE2};           ///< Secondary type byte
   uint8_t hop{defaults::HOP};               ///< Hop count
   uint8_t command{command::CHECK};          ///< Command byte
-  uint8_t payload_1{defaults::PAYLOAD_1};   ///< Payload byte at offset 20
-  uint8_t payload_2{defaults::PAYLOAD_2};   ///< Payload byte at offset 21
+  uint8_t payload_1{defaults::PAYLOAD_1};   ///< First prefix byte after the destination
+  uint8_t payload_2{defaults::PAYLOAD_2};   ///< Second prefix byte after the destination
   bool diagnostic{false};  ///< Mode gate only, never serialized.
 };
 

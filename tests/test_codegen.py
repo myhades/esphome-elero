@@ -6,13 +6,22 @@ from pathlib import Path
 
 import pytest
 import yaml
-from elero.cover import ACTION_SCHEMA
+from elero.cover import ACTION_SCHEMA, TRAVEL_SCHEMA
+
+from esphome import config_validation as cv
 
 
 def test_frame_headers():
     for frame, type2, hop in [(0x44, 0x10, 0), (0x69, 0, 10), (0x6A, 0, 10)]:
         action = ACTION_SCHEMA({"command": 0x21, "type": frame})
         assert (action["type2"], action["hop"]) == (type2, hop)
+        assert action["payload_2"] == (3 if frame == 0x44 else 4)
+        explicit = ACTION_SCHEMA({"command": 0x20, "type": frame, "payload_2": 1})
+        assert explicit["payload_2"] == 1
+    assert TRAVEL_SCHEMA({"command": 0x21, "type": 0x44})["packets"] == 3
+    for invalid in (0, 4):
+        with pytest.raises(cv.Invalid):
+            TRAVEL_SCHEMA({"command": 0x21, "type": 0x6A, "packets": invalid})
 
 
 @pytest.fixture
@@ -40,8 +49,16 @@ def test_complete_native_codegen(config, tmp_path):
     source = (src / "main.cpp").read_text(encoding="utf-8")
     assert source.count("App.register_cover(") == 1
     assert "set_travel_times(27000, 29000, 2000)" in source
-    assert ".up = elero::RfAction{" in source and ".command = 33" in source
-    assert ".use_status_address = true" in source.split(".check = elero::RfAction{")[1].split("}")[0]
+    profile = source.split("set_profile(elero::RfProfile{")[1]
+    assert ".command_address = 3145729," in profile and ".channel = 33," in profile
+    for action, command in (("up", 33), ("down", 65), ("stop", 16), ("check", 0)):
+        fields = profile.split(f".{action} = elero::RfAction{{")[1].split("}")[0]
+        assert f".command = {command}," in fields and ".type = 106," in fields and ".packets = 1" in fields
+        if action == "check":
+            assert ".use_status_address = true" in fields
+            assert ".type2 = 0," in fields and ".hop = 10," in fields and ".payload_2 = 4," in fields
+        else:
+            assert ".type2 = 16," in fields and ".hop = 0," in fields and ".payload_2 = 1," in fields
     assert "radio->add_cover(raffstore)" in source
     assert "TiltStepButton(" not in source
     assert source.count("App.register_button(") == 1
@@ -58,6 +75,17 @@ def test_complete_native_codegen(config, tmp_path):
         return {f.relative_to(folder) for f in folder.rglob("*") if f.suffix in {".h", ".cpp"}}
 
     assert sources(generated) == sources(component)
+
+
+def test_legacy_channel_profile(config, tmp_path):
+    cover = config["cover"][0]
+    cover["command_address"] = 0x200001
+    for action in ("up", "down", "stop"):
+        cover["commands"][action] = {"command": cover["commands"][action]["command"], "type": 0x44}
+    source = (generate(config, tmp_path) / "main.cpp").read_text(encoding="utf-8")
+    assert ".command_address = 2097153," in source
+    assert source.count(".packets = 3") == 3
+    assert source.count(".payload_2 = 3,") == 3
 
 
 @pytest.mark.parametrize("with_cover", [False, True])

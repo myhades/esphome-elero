@@ -28,6 +28,7 @@ struct RfPacketInfo {
 struct RfAction {
   uint8_t command{}, type{}, type2{}, hop{}, payload_1{}, payload_2{};
   bool use_status_address{};
+  uint8_t packets{1};
 };
 
 struct RfProfile {

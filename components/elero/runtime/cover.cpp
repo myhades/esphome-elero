@@ -88,7 +88,7 @@ void YamlCover::travel_(uint8_t command, float target) {
   if (stop)
     sender_.clear_queue();
   const auto &action = stop ? profile_.stop : up ? profile_.up : profile_.down;
-  if (!sender_.enqueue_encoded(profile_.encode(action), packet::button::PACKETS))
+  if (!sender_.enqueue_encoded(profile_.encode(action), action.packets))
     return;
   const uint32_t now = millis();
   ESP_LOGD(TAG, "COMMAND t=%lu device=0x%06x action=0x%02x queue=%u", static_cast<unsigned long>(now),
@@ -104,17 +104,17 @@ void YamlCover::travel_(uint8_t command, float target) {
 }
 
 void YamlCover::query_status() {
-  // CHECK is always explicit. It may interfere with an active movement.
-  if (!hub_->normal_control_enabled())
+  if (!hub_->normal_control_enabled() || sender_.is_busy() || !std::holds_alternative<cover_sm::Idle>(state_))
     return;
-  if (sender_.enqueue_encoded(profile_.encode(profile_.check), packet::limits::CHECK_PACKETS))
+  if (sender_.enqueue_encoded(profile_.encode(profile_.check), profile_.check.packets))
     ESP_LOGD(TAG, "CHECK queued for 0x%06x", static_cast<unsigned>(profile_.status_address));
 }
 
 void YamlCover::tilt_step(bool up) {
   if (!hub_->normal_control_enabled() || !profile_.supports_tilt)
     return;
-  if (!sender_.enqueue_encoded(profile_.encode(up ? profile_.tilt_up : profile_.tilt_down), packet::button::PACKETS))
+  const auto &action = up ? profile_.tilt_up : profile_.tilt_down;
+  if (!sender_.enqueue_encoded(profile_.encode(action), action.packets))
     return;
   tilting_ = true;
   reason_ = up ? "tilt_up_queued" : "tilt_down_queued";
@@ -188,6 +188,8 @@ void YamlCover::on_packet(const RfPacketInfo &frame) {
     const uint8_t command = profile_.observed_command(frame);
     if (command == packet::command::INVALID || recent_.repeated(now, frame.type, frame.cnt, frame.command))
       return;
+    // A physical remote command supersedes any queued travel or timed target.
+    cancel_pending();
     tilting_ = command == packet::command::TILT;
     if (tilting_) {
       reason_ = "observed_tilt_command";
@@ -195,9 +197,6 @@ void YamlCover::on_packet(const RfPacketInfo &frame) {
       state_ = cover_sm::on_command(state_, command, now, timing_);
       confirmed_ = false;
       reason_ = "observed_remote_command";
-      // A matched physical STOP supersedes local travel retries too.
-      if (command == packet::command::STOP)
-        cancel_pending();
     }
   }
   publish_(now);

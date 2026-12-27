@@ -17,28 +17,33 @@ DURATION = cv.All(cv.positive_time_period_milliseconds, cv.Range(max=cv.TimePeri
 
 
 def action_header_defaults(config):
-    config.setdefault("type2", 0x10 if config["type"] == 0x44 else 0)
-    config.setdefault("hop", 0 if config["type"] == 0x44 else 0x0A)
+    button = config["type"] == 0x44
+    config.setdefault("type2", 0x10 if button else 0)
+    config.setdefault("hop", 0 if button else 0x0A)
+    config.setdefault("payload_2", 3 if button else 4)
     return config
 
 
-ACTION_SCHEMA = cv.All(
-    cv.Schema(
-        {
-            cv.Required("command"): cv.hex_uint8_t,
-            cv.Required("type"): cv.All(cv.hex_uint8_t, cv.one_of(0x44, 0x69, 0x6A)),
-            cv.Optional("type2"): cv.hex_uint8_t,
-            cv.Optional("hop"): cv.hex_uint8_t,
-            cv.Optional("payload_1", default=0): cv.hex_uint8_t,
-            cv.Optional("payload_2", default=4): cv.hex_uint8_t,
-            cv.Optional("destination", default="command"): cv.one_of("command", "status"),
-        }
-    ),
+ACTION_FIELDS = cv.Schema(
+    {
+        cv.Required("command"): cv.hex_uint8_t,
+        cv.Required("type"): cv.All(cv.hex_uint8_t, cv.one_of(0x44, 0x69, 0x6A)),
+        cv.Optional("type2"): cv.hex_uint8_t,
+        cv.Optional("hop"): cv.hex_uint8_t,
+        cv.Optional("payload_1", default=0): cv.hex_uint8_t,
+        cv.Optional("payload_2"): cv.hex_uint8_t,
+        cv.Optional("destination", default="command"): cv.one_of("command", "status"),
+    }
+)
+ACTION_SCHEMA = cv.All(ACTION_FIELDS, action_header_defaults)
+TRAVEL_SCHEMA = cv.All(
+    ACTION_FIELDS.extend({cv.Optional("packets", default=3): cv.int_range(min=1, max=3)}),
     action_header_defaults,
 )
 
 
-def validate_timing(config):
+def validate_profile(config):
+    config.setdefault("command_address", config["status_address"])
     opening = config["open_duration"].total_milliseconds
     closing = config["close_duration"].total_milliseconds
     if bool(opening) != bool(closing):
@@ -57,7 +62,7 @@ CONFIG_SCHEMA = cv.All(
             cv.GenerateID("elero_id"): cv.use_id(elero),
             cv.Required("status_address"): ADDRESS,
             cv.Required("remote_address"): ADDRESS,
-            cv.Required("command_address"): ADDRESS,
+            cv.Optional("command_address"): ADDRESS,
             cv.Required("channel"): cv.int_range(min=0, max=255),
             cv.Optional("open_duration", default="0s"): DURATION,
             cv.Optional("close_duration", default="0s"): DURATION,
@@ -69,14 +74,15 @@ CONFIG_SCHEMA = cv.All(
             cv.Optional("tilt", default=False): cv.boolean,
             cv.Required("commands"): cv.Schema(
                 {
-                    **{cv.Required(action): ACTION_SCHEMA for action in ("up", "down", "stop", "check")},
-                    **{cv.Optional(action): ACTION_SCHEMA for action in ("tilt_up", "tilt_down")},
+                    **{cv.Required(action): TRAVEL_SCHEMA for action in ("up", "down", "stop")},
+                    cv.Required("check"): ACTION_SCHEMA,
+                    **{cv.Optional(action): TRAVEL_SCHEMA for action in ("tilt_up", "tilt_down")},
                 }
             ),
         }
     )
     .extend(cv.COMPONENT_SCHEMA),
-    validate_timing,
+    validate_profile,
 )
 
 
@@ -99,6 +105,7 @@ def action_config(action):
         RfAction,
         *((key, int(action[key])) for key in ("command", "type", "type2", "hop", "payload_1", "payload_2")),
         ("use_status_address", action["destination"] == "status"),
+        ("packets", action.get("packets", 1)),
     )
 
 

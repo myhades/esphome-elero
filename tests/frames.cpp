@@ -93,6 +93,88 @@ void test_group_stop() {
   assert(observe(direct) == command::INVALID);
 }
 
+// Paired MonoTel 2. Source and motor addresses replaced with test addresses.
+// Each direction starts on the channel. The sustained command and STOP are unicast.
+void test_paired_remote() {
+  RfProfile profile{};
+  profile.remote_address = 0x010203;
+  profile.status_address = 0x040506;
+  profile.command_address = profile.status_address;
+  profile.channel = 0x21;
+  profile.up = {0x21, 0x6a, 0x10, 0, 0, 1, false, 1};
+  profile.down = {0x41, 0x6a, 0x10, 0, 0, 1, false, 1};
+  profile.stop = {0x10, 0x6a, 0x10, 0, 0, 1, false, 1};
+  profile.check = {0, 0x6a, 0, 10, 0, 4, true, 1};
+  auto verify = [&](const RfAction &action, const auto &capture, uint8_t observed) {
+    auto params = profile.encode(action);
+    params.counter = capture[1];
+    uint8_t wire[CC1101_FIFO_LENGTH]{};
+    auto n = build_tx_packet(params, wire);
+    const auto parsed = parse_packet(capture, sizeof capture);
+    assert(parsed.valid && parsed.command == action.command && parsed.prefix[1] == 1);
+    // The remote's encoded block differs at the same header counter. Check
+    // the entire routing header and prefix, then compare the parsed action.
+    assert(n + CC1101_APPEND_SIZE == sizeof capture);
+    assert(!memcmp(wire, capture, n - sizeof parsed.payload));
+    wire[n + 1] = 0x80;
+    const auto sent = parse_packet(wire, n + CC1101_APPEND_SIZE);
+    assert(sent.valid && sent.command == parsed.command);
+    RfPacketInfo rx{};
+    rx.src = parsed.src_addr;
+    rx.channel = parsed.channel;
+    rx.type = parsed.type;
+    rx.command = parsed.command;
+    rx.dests_len = parsed.dests_len;
+    memcpy(rx.raw, capture, sizeof capture);
+    assert(profile.observed_command(rx) == observed);
+    if (observed != command::INVALID) {
+      Hub hub;
+      CommandSender sender(params.counter);
+      assert(sender.enqueue_encoded(params, action.packets));
+      sender.process_queue(esphome::now_ms, &hub, "paired");
+      assert(hub.calls == 1 && hub.frames == 1 && hub.last.dst_addr == profile.status_address);
+      sender.on_tx_complete(true);
+      assert(!sender.is_busy());
+      rx.channel = 0x11;
+      assert(profile.observed_command(rx) == command::INVALID);
+    }
+  };
+  // Releasing a short press carries command zero but is not a status request.
+  constexpr uint8_t release[] = {
+      0x1b,36,0x44,0x10,0,1,0x21, 1,2,3, 1,2,3, 1,2,3, 1,0x21,0,1,
+      0x6a,0x4b,0xa5,0xc0,0x5a,0xe7,0x16,0x2d,0x49,0xb0};
+  constexpr uint8_t press_up[] = {
+      0x1b,39,0x44,0x10,0,1,0x21, 1,2,3, 1,2,3, 1,2,3, 1,0x21,0,1,
+      0x0c,0xd2,0x72,0x34,0x34,0x82,0x9c,0x8e,0x50,0xb1};
+  constexpr uint8_t up[] = {
+      0x1d,40,0x6a,0x10,0,1,0x21, 1,2,3, 1,2,3, 1,2,3, 1,4,5,6,0,1,
+      0x19,0xcd,0xc2,0xeb,0x13,0xcd,0x59,0xe7,0x52,0xaf};
+  constexpr uint8_t stop[] = {
+      0x1d,41,0x6a,0x10,0,1,0x21, 1,2,3, 1,2,3, 1,2,3, 1,4,5,6,0,1,
+      0x39,0x81,0x28,0x06,0x03,0x71,0xb9,0x75,0x54,0xb0};
+  constexpr uint8_t press_down[] = {
+      0x1b,42,0x44,0x10,0,1,0x21, 1,2,3, 1,2,3, 1,2,3, 1,0x21,0,1,
+      0xe5,0x5f,0xc1,0x18,0x26,0x63,0xea,0x59,0x52,0xb0};
+  constexpr uint8_t down[] = {
+      0x1d,43,0x6a,0x10,0,1,0x21, 1,2,3, 1,2,3, 1,2,3, 1,4,5,6,0,1,
+      0xb5,0xbe,0x8d,0x92,0x96,0xf4,0x3a,0x9c,0x50,0xaf};
+  verify({0,0x44,0x10,0,0,1}, release, command::INVALID);
+  const auto query = profile.encode(profile.check);
+  assert(query.type == msg_type::COMMAND && query.command == command::CHECK && query.channel == 0x21);
+  assert(query.dst_addr == profile.status_address && query.type2 == 0 && query.hop == 10 && query.payload_2 == 4);
+  verify({0x20,0x44,0x10,0,0,1}, press_up, command::INVALID);
+  verify(profile.up, up, command::UP);
+  verify(profile.stop, stop, command::STOP);
+  verify({0x40,0x44,0x10,0,0,1}, press_down, command::INVALID);
+  verify(profile.down, down, command::DOWN);
+  constexpr uint8_t stopped[] = {
+      0x1d,4,0xca,0x10,0x0a,1,0x29, 4,5,6, 4,5,6, 1,2,3, 1,1,2,3,1,0x62,
+      0xc3,0xd6,0x2f,0x3a,0x49,0x85,0xc2,0x61,0x07,0xaf};
+  const auto reply = parse_packet(stopped, sizeof stopped);
+  assert(reply.valid && reply.src_addr == profile.status_address && reply.dst_addr == profile.remote_address);
+  assert(reply.state == state::STOPPED && reply.rssi == -70.5f);
+}
+
 void test_travel() {
   using namespace cover_sm;
   Context timing{};
@@ -111,6 +193,12 @@ void test_travel() {
   assert(std::holds_alternative<Stopping>(stopped));
   assert(position(stopped, start + 13500, timing) == 0.75f);
   assert(!is_moving(on_rf_status(stopped, state::MOVING_DOWN, start + 14000, timing)));
+  for (auto limit : {state::TOP, state::TOP_TILT, state::BOTTOM, state::BOTTOM_TILT}) {
+    auto at_limit = on_rf_status(stopped, limit, start + 13075, timing);
+    assert(!std::get<Idle>(at_limit).estimated_endpoint);
+    const bool top = limit == state::TOP || limit == state::TOP_TILT;
+    assert(position(at_limit, start + 13075, timing) == (top ? POSITION_OPEN : POSITION_CLOSED));
+  }
   auto confirmed = on_rf_status(down, state::BOTTOM, start + 15000, timing);
   assert(!std::get<Idle>(confirmed).estimated_endpoint);
   assert(position(confirmed, start + 15000, timing) == POSITION_CLOSED);
@@ -200,6 +288,7 @@ void test_frames() {
   static_assert(CC1101RxStatus::decode(0x80, 0x80).rssi == -138.0f);
   static_assert(CC1101RxStatus::decode(0xff, 0x80).rssi == -74.5f);
   test_group_stop();
+  test_paired_remote();
   test_travel();
   test_interruptions();
   auto stop = parse_packet(STOP, sizeof STOP);
@@ -229,7 +318,7 @@ void test_frames() {
   profile.command_address = 0x070809;
   profile.remote_address = 0x010203;
   profile.channel = 17;
-  profile.up = {0x21, 0x44, 0x10, 0};
+  profile.up = {0x21, 0x44, 0x10, 0, 0, 3};
   profile.stop = {0x10, 0x44, 0x10, 0};
   profile.check = {0, 0x6a, 0, 10, 0, 4, true};
   auto check = profile.encode(profile.check);

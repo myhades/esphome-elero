@@ -110,8 +110,8 @@ size_t build_tx_packet(const TxParams &params, uint8_t *out_buf) {
   else
     write_addr(dest, params.dst_addr);
   auto *prefix = dest + (channel_button ? 1 : ADDR_SIZE);
-  prefix[0] = channel_button ? 0x00 : params.payload_1;
-  prefix[1] = channel_button ? 0x03 : params.payload_2;
+  prefix[0] = params.payload_1;
+  prefix[1] = params.payload_2;
 
   uint8_t *enc = prefix + 2;
   uint16_t code = calc_crypto_code(params.counter);
