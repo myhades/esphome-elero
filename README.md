@@ -23,10 +23,3 @@ Use your own pins, paired addresses, channel and travel times.
 
 Run `uv run --directory scripts --locked pytest -q` with a C++17 compiler.
 Build locally with `python scripts/dev.py build <device.yaml>`.
-
-## Releases
-
-Use Conventional Commits. The Release workflow groups `feat` under New and `fix` under Fixes.
-Update the version in `scripts/pyproject.toml` and `scripts/uv.lock` on main.
-Run Release with the version number (without `v`) to preview notes.
-Select Publish to run CI, publish the tag and advance `stable` after verification.
