@@ -192,7 +192,7 @@ void test_travel() {
   auto stopped = on_command(down, command::STOP, start + 13000, timing);
   assert(std::holds_alternative<Stopping>(stopped));
   assert(position(stopped, start + 13500, timing) == 0.75f);
-  assert(!is_moving(on_rf_status(stopped, state::MOVING_DOWN, start + 14000, timing)));
+  assert(is_moving(on_rf_status(stopped, state::MOVING_DOWN, start + 14000, timing)));
   for (auto limit : {state::TOP, state::TOP_TILT, state::BOTTOM, state::BOTTOM_TILT}) {
     auto at_limit = on_rf_status(stopped, limit, start + 13075, timing);
     assert(!std::get<Idle>(at_limit).estimated_endpoint);
@@ -202,6 +202,42 @@ void test_travel() {
   auto confirmed = on_rf_status(down, state::BOTTOM, start + 15000, timing);
   assert(!std::get<Idle>(confirmed).estimated_endpoint);
   assert(position(confirmed, start + 15000, timing) == POSITION_CLOSED);
+
+  // Captured UP from bottom, DOWN from top, and DOWN after a manual stop.
+  timing.endpoint_margin_ms = 5000;
+  auto up = on_command(Idle{0}, command::UP, start, timing, 159);
+  up = on_rf_status(up, state::BOTTOM, start + 147, timing, 159);
+  assert(operation(up) == Operation::OPENING);
+  assert(is_idle(on_rf_status(up, state::BOTTOM, start + 3000, timing, 160)));
+  up = on_tick(up, start + 60000, timing);
+  assert(is_idle(on_rf_status(up, state::MOVING_UP, start + 120000, timing, 160)));
+  assert(operation(on_rf_status(up, state::MOVING_DOWN, start + 120000, timing)) == Operation::CLOSING);
+
+  down = on_command(up, command::DOWN, start, timing, 213);
+  down = on_rf_status(down, state::TOP, start + 88, timing, 213);
+  assert(operation(down) == Operation::CLOSING);
+  for (int i = 1; i <= 3; ++i)
+    down = on_rf_status(down, state::MOVING_DOWN, start + i * 5000, timing, 213 + i);
+  stopped = on_command(down, command::STOP, start + 20000, timing);
+  assert(position(stopped, start + 20000, timing) == 1.0f - 20000.0f / 52000.0f);
+  stopped = on_tick(stopped, start + 23000, timing);
+  assert(is_moving(on_rf_status(stopped, state::MOVING_DOWN, start + 24000, timing)));
+  down = on_command(stopped, command::DOWN, start + 25000, timing, 225);
+  down = on_rf_status(down, state::STOPPED, start + 25118, timing, 225);
+  assert(operation(down) == Operation::CLOSING);
+  assert(is_idle(on_rf_status(down, state::STOPPED, start + 28000, timing, 226)));
+  assert(is_moving(on_tick(down, start + 61999, timing)));
+  down = on_tick(down, start + 62001, timing);
+  for (int i = 0; i < 30; ++i) {
+    down = on_rf_status(down, state::MOVING_DOWN, start + 63000 + i * 5000, timing);
+    assert(is_idle(down));
+  }
+  assert(is_moving(on_rf_status(down, state::START_MOVING_DOWN, start + 220000, timing)));
+  auto limit = on_rf_status(down, state::BOTTOM, start + 220000, timing);
+  assert(is_moving(on_rf_status(limit, state::MOVING_DOWN, start + 221000, timing)));
+  auto remote = on_command(Idle{1}, command::DOWN, start, timing);
+  auto expired = on_tick(remote, start + 57000, timing);
+  assert(is_moving(on_rf_status(expired, state::MOVING_DOWN, start + 59000, timing)));
 }
 
 void test_status_checks() {
@@ -210,30 +246,29 @@ void test_status_checks() {
     StatusChecks checks;
     checks.schedule(start, 3000);
     uint32_t now = start + 3000;
-    assert(!checks.due(now - 1, Idle{}) && checks.due(now, Idle{}));
-    assert(!checks.due(now, Opening{}) && !checks.due(now, Closing{}) && !checks.due(now, Stopping{}));
+    assert(!checks.due(now - 1) && checks.due(now));
     uint8_t sequence = 0;
     for (uint32_t interval : {15000u, 30000u, 60000u, 60000u, 60000u}) {
-      assert(checks.due(now, Idle{}));
+      assert(checks.due(now));
       checks.queued(now, ++sequence);
       now += interval;
-      assert(!checks.due(now - 1, Idle{}));
+      assert(!checks.due(now - 1));
     }
-    assert(checks.due(now, Idle{}));
+    assert(checks.due(now));
     checks.queued(now, ++sequence);
     checks.schedule(now + 100);
-    assert(!checks.due(now + 120099, Idle{}));
-    assert(checks.due(now + 120100, Idle{}));
+    assert(!checks.due(now + 120099));
+    assert(checks.due(now + 120100));
     now += 120100;
     checks.queued(now, ++sequence);
-    assert(!checks.due(now + 14999, Idle{}) && checks.due(now + 15000, Idle{}));
+    assert(!checks.due(now + 14999) && checks.due(now + 15000));
     now += 15000;
     checks.queued(now, ++sequence);
     now += 30000;
     // A long outage must not wrap the attempt count back to fast retries.
     for (unsigned i = 0; i < 300; ++i) {
       checks.queued(now, sequence = next_counter(sequence));
-      assert(!checks.due(now + 59999, Idle{}) && checks.due(now + 60000, Idle{}));
+      assert(!checks.due(now + 59999) && checks.due(now + 60000));
       now += 60000;
     }
 
@@ -241,7 +276,7 @@ void test_status_checks() {
     checks.control(start + 10, 3000);
     assert(checks.stale(start + 80, 5) && !checks.stale(start + 80, 6));
     assert(!checks.stale(start + 501, 5));
-    assert(!checks.due(start + 3009, Idle{}) && checks.due(start + 3010, Idle{}));
+    assert(!checks.due(start + 3009) && checks.due(start + 3010));
 
     CommandSender sender;
     Hub hub;
@@ -258,6 +293,9 @@ void test_status_checks() {
     sender.process_queue(start, &hub, "up");
     sender.complete_if_current(old, true);
     assert(hub.last.command == 0x21 && sender.is_busy());
+    assert(sender.queued_counter() == hub.last.counter);
+    assert(sender.enqueue_encoded(up, 1));
+    assert(sender.queued_counter() == next_counter(hub.last.counter));
   }
 }
 

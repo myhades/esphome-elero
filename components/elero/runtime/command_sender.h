@@ -166,6 +166,13 @@ class CommandSender {
 
   State state() const { return this->state_; }
   uint8_t counter() const { return command_.counter; }
+  // Each queued command consumes one counter, independent of burst length.
+  uint8_t queued_counter() const {
+    uint8_t value = counter();
+    for (size_t i = 1; i < command_queue_.size(); ++i)
+      value = packet::next_counter(value);
+    return value;
+  }
   void cancel_check() {
     if (!command_queue_.empty() && command_queue_.front().encoding.command == packet::command::CHECK)
       clear_queue();

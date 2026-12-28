@@ -100,7 +100,7 @@ void YamlCover::travel_(uint8_t command, float target) {
            static_cast<unsigned>(profile_.status_address), action.command, unsigned(sender_.queue_size()));
   if (!stop)
     last_direction_ = up ? cover_sm::Operation::OPENING : cover_sm::Operation::CLOSING;
-  state_ = cover_sm::on_command(state_, command, now, timing_);
+  state_ = cover_sm::on_command(state_, command, now, timing_, sender_.queued_counter());
   target_ = target;
   tilting_ = false;
   confirmed_ = false;
@@ -109,8 +109,7 @@ void YamlCover::travel_(uint8_t command, float target) {
 }
 
 void YamlCover::query_status() {
-  // Manual and scheduled queries share the same idle-only path.
-  if (!hub_->normal_control_enabled() || sender_.is_busy() || !std::holds_alternative<cover_sm::Idle>(state_))
+  if (!hub_->normal_control_enabled() || sender_.is_busy())
     return;
   if (sender_.enqueue_encoded(profile_.encode(profile_.check), profile_.check.packets)) {
     checks_.queued(millis(), sender_.counter());
@@ -189,10 +188,10 @@ void YamlCover::on_packet(const RfPacketInfo &frame) {
     const bool moving = raw_state_ == MOVING_UP || raw_state_ == MOVING_DOWN || raw_state_ == START_MOVING_UP ||
                         raw_state_ == START_MOVING_DOWN;
     if (!(tilting_ && moving))
-      state_ = cover_sm::on_rf_status(state_, raw_state_, now, timing_);
+      state_ = cover_sm::on_rf_status(state_, raw_state_, now, timing_, frame.channel);
     checks_.schedule(now);
-    if (moving) sender_.cancel_check();
-    confirmed_ = raw_state_ == TOP || raw_state_ == BOTTOM || raw_state_ == TOP_TILT || raw_state_ == BOTTOM_TILT;
+    confirmed_ = std::holds_alternative<cover_sm::Idle>(state_) &&
+                 (raw_state_ == TOP || raw_state_ == BOTTOM || raw_state_ == TOP_TILT || raw_state_ == BOTTOM_TILT);
     if (confirmed_)
       timing_.position_known = true;
     reason_ = "rf_status";
@@ -239,7 +238,7 @@ void YamlCover::tick(uint32_t now) {
     if (std::holds_alternative<cover_sm::Opening>(state_) ? pos >= target_ : pos <= target_)
       travel_(packet::command::STOP);
   }
-  if (checks_.due(now, state_) && profile_.check.command == packet::command::CHECK &&
+  if (checks_.due(now) && profile_.check.command == packet::command::CHECK &&
       profile_.check.type == packet::msg_type::COMMAND &&
       profile_.encode(profile_.check).dst_addr == profile_.status_address)
     query_status();

@@ -27,25 +27,28 @@ constexpr float NO_TARGET = -1.0f;        ///< No intermediate target position
 // STATES — each carries exactly its own data
 // ═══════════════════════════════════════════════════════════════════════════════
 
+/// ESPHome-compatible operation enum.
+enum class Operation : uint8_t { IDLE = 0, OPENING = 1, CLOSING = 2 };
+
 struct Idle {
     float position{0.5f};  ///< Internal estimate; validity lives in Context
-    bool suppress_moving{false};
+    Operation completed{Operation::IDLE};
     bool estimated_endpoint{false};
 };
 
 struct Opening {
     float    start_position{POSITION_CLOSED};
     uint32_t start_ms{0};
+    uint8_t local_counter{0};  ///< Zero for movement observed over RF.
 };
 
 struct Closing {
     float    start_position{POSITION_CLOSED};
     uint32_t start_ms{0};
+    uint8_t local_counter{0};  ///< Zero for movement observed over RF.
 };
 
-/// Post-stop cooldown state. Transient RF "still moving" responses are
-/// blocked for post_stop_cooldown_ms after an explicit STOP.
-/// User commands override the cooldown.
+/// Hold the estimated position until a report or the post-stop query.
 struct Stopping {
     float    position{POSITION_CLOSED};  ///< Frozen at moment of stop
     uint32_t stop_ms{0};
@@ -66,8 +69,8 @@ class StatusChecks {
         attempts_ = 0;
     }
 
-    bool due(uint32_t now, const State &state) const {
-        return std::holds_alternative<Idle>(state) && static_cast<int32_t>(now - next_ms_) >= 0;
+    bool due(uint32_t now) const {
+        return static_cast<int32_t>(now - next_ms_) >= 0;
     }
 
     void queued(uint32_t now, uint8_t counter) {
@@ -104,7 +107,7 @@ struct Context {
     uint32_t open_duration_ms{0};       ///< Time for full open (0 = no position tracking)
     uint32_t close_duration_ms{0};      ///< Time for full close (0 = no position tracking)
     uint32_t movement_timeout_ms{120000};     ///< Force idle after this long
-    uint32_t post_stop_cooldown_ms{3000};     ///< Ignore transient RF after STOP
+    uint32_t post_stop_cooldown_ms{3000};     ///< Delay before post-stop query
     uint32_t endpoint_margin_ms{0};          ///< 0 disables calibrated endpoint fallback
     bool position_known{false};            ///< Unknown origin requires a full travel interval
 };
@@ -126,9 +129,6 @@ bool is_moving(const State &state);
 /// Whether the cover is in a stable state (Idle or Stopping).
 bool is_idle(const State &state);
 
-/// ESPHome-compatible operation enum.
-enum class Operation : uint8_t { IDLE = 0, OPENING = 1, CLOSING = 2 };
-
 /// Map current state to ESPHome operation enum.
 Operation operation(const State &state);
 
@@ -142,7 +142,8 @@ Operation operation(const State &state);
 /// @param now Current millis()
 /// @param ctx Device parameters
 /// @return New state (may be unchanged)
-State on_rf_status(const State &state, uint8_t state_byte, uint32_t now, const Context &ctx);
+State on_rf_status(const State &state, uint8_t state_byte, uint32_t now, const Context &ctx,
+                   uint8_t echoed_counter = 0);
 
 /// Process a local or observed travel command.
 /// @param state Current state
@@ -150,7 +151,8 @@ State on_rf_status(const State &state, uint8_t state_byte, uint32_t now, const C
 /// @param now Current millis()
 /// @param ctx Device parameters
 /// @return New state (may be unchanged)
-State on_command(const State &state, uint8_t cmd_byte, uint32_t now, const Context &ctx);
+State on_command(const State &state, uint8_t cmd_byte, uint32_t now, const Context &ctx,
+                 uint8_t local_counter = 0);
 
 /// Process a time tick — checks movement timeout and cooldown expiration.
 /// Call this periodically from loop().

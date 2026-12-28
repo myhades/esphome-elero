@@ -90,8 +90,20 @@ static bool is_rf_stopped(uint8_t s) {
 // ─── RF Status transitions ─────────────────────────────────────────────────
 
 State on_rf_status(const State &state, uint8_t state_byte, uint32_t now,
-                   const Context &ctx) {
+                   const Context &ctx, uint8_t echoed_counter) {
     const uint8_t s = state_byte;
+    // The travel reply can describe the origin before the motor starts.
+    // Only the matching command echo gets this exception, never a later CHECK.
+    if (echoed_counter != 0) {
+        const auto *up = std::get_if<Opening>(&state);
+        const auto *down = std::get_if<Closing>(&state);
+        if (up && up->local_counter == echoed_counter &&
+            (s == packet::state::BOTTOM || s == packet::state::BOTTOM_TILT || s == packet::state::STOPPED))
+            return state;
+        if (down && down->local_counter == echoed_counter &&
+            (s == packet::state::TOP || s == packet::state::TOP_TILT || s == packet::state::STOPPED))
+            return state;
+    }
     // Both height limits override estimates, even during the STOP cooldown.
     if (s == packet::state::TOP || s == packet::state::TOP_TILT) return Idle{POSITION_OPEN};
     if (s == packet::state::BOTTOM || s == packet::state::BOTTOM_TILT) return Idle{POSITION_CLOSED};
@@ -99,11 +111,11 @@ State on_rf_status(const State &state, uint8_t state_byte, uint32_t now,
     return std::visit(overloaded{
         // ── From Idle ──────────────────────────────────────────────
         [&](const Idle &idle) -> State {
-            if (idle.suppress_moving && (s == packet::state::MOVING_UP ||
-                                         s == packet::state::MOVING_DOWN)) return state;
+            if ((idle.completed == Operation::OPENING && s == packet::state::MOVING_UP) ||
+                (idle.completed == Operation::CLOSING && s == packet::state::MOVING_DOWN)) return state;
             if (is_rf_moving_up(s)) return Opening{idle.position, now};
             if (is_rf_moving_down(s)) return Closing{idle.position, now};
-            // TILT, INTERMEDIATE, warnings — stay idle
+            if (is_rf_stopped(s) || s == packet::state::TILT) return Idle{idle.position};
             return state;
         },
 
@@ -158,9 +170,9 @@ State on_rf_status(const State &state, uint8_t state_byte, uint32_t now,
         },
 
         // ── From Stopping (cooldown) ───────────────────────────────
-        [&](const Stopping &) -> State {
-            // During cooldown, only definitive endpoint states are respected.
-            // Transient MOVING_UP/DOWN are ignored (they're echoes from before STOP).
+        [&](const Stopping &stop) -> State {
+            if (is_rf_moving_up(s)) return Opening{stop.position, now};
+            if (is_rf_moving_down(s)) return Closing{stop.position, now};
             return state;
         },
     }, state);
@@ -169,44 +181,23 @@ State on_rf_status(const State &state, uint8_t state_byte, uint32_t now,
 // ─── User Command transitions ──────────────────────────────────────────────
 
 State on_command(const State &state, uint8_t cmd_byte, uint32_t now,
-                 const Context &ctx) {
-    const uint8_t cmd = cmd_byte;
-    float pos = position(state, now, ctx);
-
-    return std::visit(overloaded{
-        [&](const Idle &) -> State {
-            if (cmd == packet::command::UP || cmd == packet::command::TILT)
-                return Opening{pos, now};
-            if (cmd == packet::command::DOWN)
-                return Closing{pos, now};
-            return state;  // CHECK, STOP while idle — no change
-        },
-
-        [&](const Opening &) -> State {
-            if (cmd == packet::command::STOP)
-                return Stopping{pos, now};
-            if (cmd == packet::command::DOWN)
-                return Closing{pos, now};  // Reverse
-            return state;
-        },
-
-        [&](const Closing &) -> State {
-            if (cmd == packet::command::STOP)
-                return Stopping{pos, now};
-            if (cmd == packet::command::UP || cmd == packet::command::TILT)
-                return Opening{pos, now};  // Reverse
-            return state;
-        },
-
-        [&](const Stopping &) -> State {
-            // User commands override cooldown
-            if (cmd == packet::command::UP || cmd == packet::command::TILT)
-                return Opening{pos, now};
-            if (cmd == packet::command::DOWN)
-                return Closing{pos, now};
-            return state;
-        },
-    }, state);
+                 const Context &ctx, uint8_t local_counter) {
+    const float pos = position(state, now, ctx);
+    if (cmd_byte == packet::command::STOP) {
+        if (is_moving(state)) return Stopping{pos, now};
+        return Idle{pos};
+    }
+    if (cmd_byte == packet::command::UP || cmd_byte == packet::command::TILT) {
+        if (const auto *up = std::get_if<Opening>(&state))
+            return Opening{up->start_position, up->start_ms, local_counter};
+        return Opening{pos, now, local_counter};
+    }
+    if (cmd_byte == packet::command::DOWN) {
+        if (const auto *down = std::get_if<Closing>(&state))
+            return Closing{down->start_position, down->start_ms, local_counter};
+        return Closing{pos, now, local_counter};
+    }
+    return state;
 }
 
 // ─── Tick transitions (timeouts) ────────────────────────────────────────────
@@ -222,7 +213,7 @@ State on_tick(const State &state, uint32_t now, const Context &ctx) {
             const float remaining = ctx.position_known ? 1.0f - s.start_position : 1.0f;
             if (fallback && (now - s.start_ms) >=
                 ctx.open_duration_ms * remaining + ctx.endpoint_margin_ms)
-                return Idle{POSITION_OPEN, true, true};
+                return Idle{POSITION_OPEN, s.local_counter ? Operation::OPENING : Operation::IDLE, true};
             if (!fallback && (now - s.start_ms) >= ctx.movement_timeout_ms) {
                 float pos = position_during_opening(
                     s.start_position, s.start_ms, now, ctx.open_duration_ms);
@@ -238,7 +229,7 @@ State on_tick(const State &state, uint32_t now, const Context &ctx) {
             const float remaining = ctx.position_known ? s.start_position : 1.0f;
             if (fallback && (now - s.start_ms) >=
                 ctx.close_duration_ms * remaining + ctx.endpoint_margin_ms)
-                return Idle{POSITION_CLOSED, true, true};
+                return Idle{POSITION_CLOSED, s.local_counter ? Operation::CLOSING : Operation::IDLE, true};
             if (!fallback && (now - s.start_ms) >= ctx.movement_timeout_ms) {
                 float pos = position_during_closing(
                     s.start_position, s.start_ms, now, ctx.close_duration_ms);
@@ -249,7 +240,7 @@ State on_tick(const State &state, uint32_t now, const Context &ctx) {
 
         [&](const Stopping &s) -> State {
             if ((now - s.stop_ms) >= ctx.post_stop_cooldown_ms) {
-                return Idle{s.position, ctx.endpoint_margin_ms > 0, false};
+                return Idle{s.position};
             }
             return state;
         },
